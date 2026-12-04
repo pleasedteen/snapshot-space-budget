@@ -1,0 +1,13 @@
+{
+  "studio": "雾港动画工作室",
+  "project": "《雾港信使》",
+  "version": "v3",
+  "title": "结尾终版",
+  "fps": 24,
+  "resolution": "1920x1080",
+  "shots": [
+    "shot02",
+    "shot03"
+  ],
+  "generatedBy": "make-fixtures"
+}

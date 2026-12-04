@@ -1,0 +1,23 @@
+{
+  "name": "animation-snapshot-library",
+  "version": "1.0.0",
+  "private": true,
+  "description": "动画工作室本地快照库：内容寻址去重、历史容量/入库峰值治理、多进程保存/恢复/回收",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "fixtures": "tsx scripts/make-fixtures.ts",
+    "verify": "tsc --noEmit && tsx scripts/verify.ts",
+    "test": "npm run verify",
+    "demo": "bash scripts/demo.sh",
+    "cli": "tsx src/cli.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  },
+  "engines": {
+    "node": ">=20.19"
+  }
+}

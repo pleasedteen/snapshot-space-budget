@@ -1,0 +1,13 @@
+node_modules/
+*.log
+npm-debug.log*
+
+# 运行演示与验证产生的本地库/输出
+demo-library/
+demo-capacity/
+demo-output/
+verify-work/
+
+# 系统/编辑器
+.DS_Store
+*.swp

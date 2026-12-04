@@ -1,0 +1,124 @@
+{
+  "description": "动画工作室快照库自带数据夹具（确定性生成，可重复运行 npm run fixtures 重建）",
+  "generatedAt": "2026-12-04T03:59:10.089Z",
+  "versions": {
+    "studio-v1": {
+      "label": "v1 开场镜头",
+      "dir": "studio-v1",
+      "files": [
+        {
+          "path": "assets/logo.dat",
+          "hash": "3fe6286037181a9c3cb5f7568162d6b485a2108df9f5db462d1b4ad68978aa93",
+          "size": 260
+        },
+        {
+          "path": "notes/script.txt",
+          "hash": "ae0750636c18f037faef0a6330fa642d1b1265f9298ee8867fd79f593716c07c",
+          "size": 200
+        },
+        {
+          "path": "project.json",
+          "hash": "dd6c9b867de94fdbbdd5244bb9bdb1c30d36469d431386e4ad8c22168034ba44",
+          "size": 228
+        },
+        {
+          "path": "scenes/shot01/frame_001.dat",
+          "hash": "eb4452dcb95d51a7e21cea163d6bd3d267deacbb91d828a3d32e4b84e5b00c11",
+          "size": 512
+        },
+        {
+          "path": "scenes/shot01/frame_002.dat",
+          "hash": "34b8b8841bbd532eb5ffb77b739f856ab735cf5ed1af5e250f863f7adec2774e",
+          "size": 480
+        }
+      ]
+    },
+    "studio-v2": {
+      "label": "v2 修订加镜头",
+      "dir": "studio-v2",
+      "files": [
+        {
+          "path": "assets/logo.dat",
+          "hash": "3fe6286037181a9c3cb5f7568162d6b485a2108df9f5db462d1b4ad68978aa93",
+          "size": 260
+        },
+        {
+          "path": "notes/script.txt",
+          "hash": "5d6c2ca95a70e14c1d43cf25154d920792c66a5f9e82c8706cfa113e8735fa91",
+          "size": 349
+        },
+        {
+          "path": "project.json",
+          "hash": "2ec97800c956efe0b9e25338bd1d6df3c0502c33ccdcbc6aaac8d2420c6ea91c",
+          "size": 245
+        },
+        {
+          "path": "scenes/shot01/frame_001.dat",
+          "hash": "ea8a0e2876b87f935eb5b5b31634e15b61b4e2056e4e6b3d3e0c797bf64430f8",
+          "size": 640
+        },
+        {
+          "path": "scenes/shot01/frame_002.dat",
+          "hash": "34b8b8841bbd532eb5ffb77b739f856ab735cf5ed1af5e250f863f7adec2774e",
+          "size": 480
+        },
+        {
+          "path": "scenes/shot02/frame_001.dat",
+          "hash": "42165ed6e2cdadef7ace3b6b01fa359517b4cb47b42e6ec2623e20bfd0cc5e1a",
+          "size": 700
+        }
+      ]
+    },
+    "studio-v3": {
+      "label": "v3 结尾终版",
+      "dir": "studio-v3",
+      "files": [
+        {
+          "path": "assets/ending.dat",
+          "hash": "5288eac945d179e1dc538b6cb8e2adbe94bcab7f144ae356503bf4dba09997b1",
+          "size": 360
+        },
+        {
+          "path": "notes/script.txt",
+          "hash": "96147e0c5092c648579c4c33a254c4337428290b89365e7ba162a2541028f8f3",
+          "size": 219
+        },
+        {
+          "path": "project.json",
+          "hash": "4525bb62a6c07a6d37f827b548d23f2e0576dd15b38c774b5e3ec00eaf4b2090",
+          "size": 242
+        },
+        {
+          "path": "scenes/shot03/frame_001.dat",
+          "hash": "fbfb32d916a5103fac4663312e2bac9b74f4b668c5b7a830cad52bb72b60363a",
+          "size": 820
+        },
+        {
+          "path": "scenes/shot03/frame_002.dat",
+          "hash": "0b570e819fd2bc90ef32e2469f981dc1848de814c8cac68f6a94336133f9e9be",
+          "size": 900
+        }
+      ]
+    }
+  },
+  "duplicateDemo": {
+    "dir": "duplicate-demo",
+    "files": [
+      {
+        "path": "README.txt",
+        "hash": "3264b5849e049ab965edf9d37425031dc2ceb610f1d8abc6866687d444ef640a",
+        "size": 176
+      },
+      {
+        "path": "team-a/identical-frame.dat",
+        "hash": "3123cbd2bc7cc0da3961b8fde749c9cfe678bdc2e4b409878eea681431ab5d0c",
+        "size": 333
+      },
+      {
+        "path": "team-b/identical-frame.dat",
+        "hash": "3123cbd2bc7cc0da3961b8fde749c9cfe678bdc2e4b409878eea681431ab5d0c",
+        "size": 333
+      }
+    ]
+  }
+}
