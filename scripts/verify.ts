@@ -12,6 +12,13 @@
  *  4. 损坏内容：恢复报告受影响文件且目标不发布；其他版本可恢复；check 报警；
  *     保存复用前校验并自愈损坏载荷
  *  5. kill -9：提交前/暂存中两种崩溃；重开只见完整提交；死租约/死锁恢复；残留可回收
+ *  6. 可续跑恢复任务：启动时从当前可见列表选定版本并固定目标；处理中途 kill -9；
+ *     版本被淘汰后 GC 仍保留任务载荷并清理无关内容；按任务身份续跑、复用重新校验
+ *     通过的文件；全部校验后一次性发布且路径/字节一致；发布后应答丢失（发布后被杀）
+ *     重试采纳原结果；已发布任务重试幂等返回原成功结果且原输出不变；同任务单进程互斥
+ *  7. 任务取消回收：强杀任务 → 取消清理暂存并解除保护；GC 回收其专属载荷，
+ *     仍被其他 active 任务引用的共享载荷保留；存活任务可被协作取消（退出码 8）；
+ *     任务流水线损坏报告受影响路径、目标不发布，修复后续跑成功
  */
 import { spawn, spawnSync } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
@@ -711,6 +718,391 @@ async function main(): Promise<number> {
   }
 
   // =========================================================================
+  section('场景 6 / 7：可续跑恢复任务 —— 选定并固定版本/目标 · 中途强杀 · 淘汰后续跑复用 · 发布后重试');
+  // =========================================================================
+  {
+    const s = join(WORK, 's6');
+    const lib = join(s, 'lib');
+    const TG = join(s, 'src-garbage'); // #1 无关旧版本：2×70=140B（2 份）
+    const T1 = join(s, 'src-major');   // #2 大版本：5 文件 / 330B，任务固定对象
+    const T2 = join(s, 'src-new');     // #3 收紧容量后保存：100B，淘汰 #1/#2
+    const targetResume = join(s, 'out-major');
+    const targetPub = join(s, 'out-pub');
+    const targetLock = join(s, 'out-lock');
+    const barrierLock = join(s, 'lock.release.barrier');
+
+    makeTree(TG, [['g1.bin', 70, 61], ['g2.bin', 70, 62]]);
+    makeTree(T1, [
+      ['project.json', 40, 63],
+      ['notes/readme.txt', 30, 64],
+      ['assets/logo.bin', 60, 65],
+      ['scenes/shot01/frame_a.bin', 120, 66],
+      ['scenes/shot01/frame_b.bin', 80, 67],
+    ]);
+    makeTree(T2, [['new/only.bin', 100, 68]]);
+    const T1Bytes = unionDedupBytes([T1]).bytes;
+    rmSync(barrierLock, { force: true });
+
+    const init6 = runCli(['init', '--root', lib, '--history-capacity', '1GiB', '--ingest-peak', '1GiB']);
+    check('场景6 init 退出码 0', init6.code === 0, init6.stderr);
+    const gSave = runJson(['save', '--root', lib, TG, '-m', '无关旧版本 G']);
+    const mSave = runJson(['save', '--root', lib, T1, '-m', '大版本 v2 定稿（任务恢复目标）']);
+    check('场景6：G 保存为 #1、大版本 T1 保存为 #2（5 文件 / 330B）',
+      gSave?.seq === 1 && mSave?.seq === 2 && mSave.fileCount === 5 && T1Bytes === 330,
+      `g=${gSave?.seq} m=${mSave?.seq}/${mSave?.fileCount} t1bytes=${T1Bytes}`);
+
+    // ---- 6a：启动任务，从当前可见列表选定 #2 并固定目标；处理完 2 个文件后强杀 ----
+    const killed = runCli(
+      ['task', 'start', '--root', lib, '2', targetResume, '--id', 'task-major-6', '--kill-after-files', '2', '--json'],
+      15_000,
+    );
+    check('演示①中途强杀：任务进程处理完 2 个文件后被 SIGKILL',
+      killed.signal === 'SIGKILL' && killed.code === null,
+      `code=${killed.code} signal=${killed.signal} stderr=${killed.stderr.slice(-200)}`);
+
+    const recAfterKill = runJson(['task', 'show', '--root', lib, 'task-major-6'])?.task;
+    check('强杀后任务记录仍 active，且固定 #2 与绝对目标（任务身份未丢）',
+      recAfterKill?.status === 'active' && recAfterKill.pin?.seq === 2 &&
+      recAfterKill.pin?.id === mSave.id && recAfterKill.target === resolve(targetResume) &&
+      recAfterKill.attempts === 1,
+      JSON.stringify({ status: recAfterKill?.status, seq: recAfterKill.pin?.seq, target: recAfterKill.target, attempts: recAfterKill.attempts }));
+    check('进度已持久化：2/5 个文件标记校验通过', Array.isArray(recAfterKill?.verifiedPaths) && recAfterKill.verifiedPaths.length === 2,
+      JSON.stringify(recAfterKill?.verifiedPaths));
+
+    const workDir6 = join(lib, 'tasks', 'task-major-6', 'work');
+    check('强杀留下 2 个已写入工作文件（在库内任务暂存区）', countFiles(workDir6) === 2, `files=${countFiles(workDir6)}`);
+    const workRels = walkRelative(workDir6);
+    const workAllGood = workRels.length === 2 && workRels.every((rel) => {
+      const src = join(T1, rel);
+      return existsSync(src) && sha256File(join(workDir6, rel)) === sha256File(src);
+    });
+    check('已写入文件字节与固定版本一致（续跑时重新校验即可复用）', workAllGood, workRels.join(', '));
+    check('强杀后发布目标尚未创建（未发布语义）', !existsSync(targetResume));
+    check('任务执行锁残留且锁内容指向已死 PID（下次执行可接管）',
+      existsSync(join(lib, 'tasks', 'task-major-6', 'run.lock')));
+
+    // ---- 6b：收紧历史容量并保存 T2，使 #1/#2 被淘汰 ----
+    const cfg6 = runCli(['config', '--root', lib, '--history-capacity', '250']);
+    check('在线收紧历史容量到 250B', cfg6.code === 0, cfg6.stderr);
+    const saveNew = runJson(['save', '--root', lib, T2, '-m', '新版本 T2']);
+    check('保存 T2(#3)：容量规划按最旧前缀淘汰 #1 G(140) 与 #2 T1(330)，仅留 T2(100)',
+      saveNew?.seq === 3 && Array.isArray(saveNew.evicted) && saveNew.evicted.map((e: any) => e.seq).join(',') === '1,2' &&
+      saveNew.dedupBytesAfter === 100,
+      JSON.stringify(saveNew?.evicted));
+    const listEv = runJson(['list', '--root', lib]);
+    check('淘汰后当前可见列表只剩 [#3]（#2 已不能作为新任务选择）',
+      JSON.stringify(listEv?.versions?.map((v: any) => v.seq)) === '[3]');
+
+    // ---- 6c：淘汰后 GC：任务载荷受保护，无关 G 照常清理 ----
+    const gcEvict = runJson(['gc', '--root', lib]);
+    check('演示②淘汰后续跑之 GC：照常清理无任务引用的 G 版本 2 份 / 140B',
+      gcEvict?.removedBlobs === 2 && gcEvict.removedBlobBytes === 140, JSON.stringify(gcEvict));
+    check('GC 根集合保留任务固定的 T1 全部 5 份载荷（版本虽已淘汰）',
+      walkRelative(T1).every((rel) => existsSync(blobFilePath(lib, sha256File(join(T1, rel))))));
+    check('GC 同时保留可见 #3 的 T2 载荷，根载荷计数 6（T1×5 + T2×1）',
+      gcEvict?.keptRootedBlobs === 6 && existsSync(blobFilePath(lib, sha256File(join(T2, 'new/only.bin')))),
+      JSON.stringify(gcEvict));
+    const gHashes = walkRelative(TG).map((rel) => sha256File(join(TG, rel)));
+    check('无关 G 的两份载荷确已从 blobs/ 删除', gHashes.every((h) => !existsSync(blobFilePath(lib, h))));
+
+    // ---- 6d：按任务身份续跑：重新校验并复用 2 个文件，补齐其余，一次性发布 ----
+    const resumeRun = runCli(['task', 'resume', '--root', lib, 'task-major-6', '--json']);
+    check('按任务身份续跑进程退出码 0', resumeRun.code === 0, `${resumeRun.stdout}\n${resumeRun.stderr}`);
+    const resume1 = JSON.parse(resumeRun.stdout) as any;
+    check('续跑返回固定版本 #2 与固定目标（不接受新目标），5 文件 / 330B',
+      resume1.ok === true && resume1.taskId === 'task-major-6' && resume1.seq === 2 &&
+      resume1.id === mSave.id && resume1.target === resolve(targetResume) &&
+      resume1.fileCount === 5 && resume1.bytes === 330,
+      JSON.stringify(resume1));
+    check('续跑复用 2 个重新校验通过的已写文件、新复制 3 个、累计 attempts=2',
+      resume1.reusedFiles === 2 && resume1.copiedFiles === 3 && resume1.attempts === 2,
+      JSON.stringify({ r: resume1.reusedFiles, c: resume1.copiedFiles, a: resume1.attempts }));
+    assertTreeEqual('续跑一次性发布的目录与固定版本 T1 相对路径/字节完全一致', T1, targetResume);
+    const recPublished = runJson(['task', 'show', '--root', lib, 'task-major-6'])?.task;
+    check('发布后任务记录为 published，库内 work 暂存已随 rename 消失',
+      recPublished?.status === 'published' && !existsSync(workDir6));
+
+    // ---- 6e：发布后重试（应答丢失的普通情形）：返回原成功结果并保留原输出 ----
+    const retryRun = runCli(['task', 'resume', '--root', lib, 'task-major-6', '--json']);
+    const retry1 = JSON.parse(retryRun.stdout) as any;
+    check('演示③发布后重试：退出 0 且标记 idempotentReplay，publishedAt 与首次一致',
+      retryRun.code === 0 && retry1.idempotentReplay === true && retry1.publishedAt === resume1.publishedAt &&
+      retry1.target === resume1.target && retry1.bytes === resume1.bytes,
+      retryRun.stdout.slice(0, 300));
+    assertTreeEqual('重试后原输出目录仍与 T1 逐字节一致（原输出保留）', T1, targetResume);
+    const shownResult = recPublished?.result;
+    check('任务记录固化的原成功结果与首次续跑返回完全一致',
+      shownResult?.publishedAt === resume1.publishedAt && shownResult?.taskId === 'task-major-6' && shownResult?.fileCount === 5);
+    const parentEntries = readdirSync(s);
+    const publishLeftovers = parentEntries.filter((n) => n.startsWith('.out-major'));
+    check('目标同级无发布临时目录残留', publishLeftovers.length === 0, publishLeftovers.join(', '));
+
+    // ---- 6f：发布后、结果落盘前被强杀（应答丢失的崩溃形态）：续跑采纳原发布 ----
+    const pubCrash = runCli(
+      ['task', 'start', '--root', lib, '3', targetPub, '--id', 'task-pub-6', '--crash-after-publish', '--json'],
+      15_000,
+    );
+    check('发布后应答丢失注入：原子 rename 完成后进程被 SIGKILL',
+      pubCrash.signal === 'SIGKILL', `code=${pubCrash.code} signal=${pubCrash.signal}`);
+    check('崩溃瞬间目标已完整发布（rename 原子性）', existsSync(targetPub) && walkRelative(targetPub).length === 1);
+    assertTreeEqual('崩溃时已发布目标内容等于当前 #3 T2', T2, targetPub);
+    const pubRec = runJson(['task', 'show', '--root', lib, 'task-pub-6'])?.task;
+    check('应答丢失时任务仍 active 且无 result（成功结果未及落盘）',
+      pubRec?.status === 'active' && pubRec?.result === undefined);
+    check('发布后 work 目录已不存在（已改名成为目标）', !existsSync(join(lib, 'tasks', 'task-pub-6', 'work')));
+    const pubFingerprint = walkRelative(targetPub)
+      .map((r) => `${r}:${sha256File(join(targetPub, r))}:${statSync(join(targetPub, r)).size}`)
+      .sort()
+      .join('|');
+
+    const adoptRun = runCli(['task', 'resume', '--root', lib, 'task-pub-6', '--json']);
+    check('重试续跑退出码 0', adoptRun.code === 0, `${adoptRun.stdout}\n${adoptRun.stderr}`);
+    const adopt = JSON.parse(adoptRun.stdout) as any;
+    check('重试识别已完整发布的目标并返回原成功结果（seq=3、同目标、adoptedAfterPublishCrash）',
+      adopt.ok === true && adopt.seq === 3 && adopt.target === resolve(targetPub) &&
+      adopt.adoptedAfterPublishCrash === true && adopt.fileCount === 1 && adopt.bytes === 100,
+      JSON.stringify(adopt));
+    const adoptRec = runJson(['task', 'show', '--root', lib, 'task-pub-6'])?.task;
+    check('采纳后任务固化 published 原结果', adoptRec?.status === 'published' && adoptRec.result?.publishedAt === adopt.publishedAt);
+    const pubRetry = runCli(['task', 'resume', '--root', lib, 'task-pub-6', '--json']);
+    const pubRetryJson = JSON.parse(pubRetry.stdout) as any;
+    check('再次重试走幂等重放，publishedAt 不变',
+      pubRetry.code === 0 && pubRetryJson.idempotentReplay === true && pubRetryJson.publishedAt === adopt.publishedAt);
+    const pubFingerprintAfter = walkRelative(targetPub)
+      .map((r) => `${r}:${sha256File(join(targetPub, r))}:${statSync(join(targetPub, r)).size}`)
+      .sort()
+      .join('|');
+    check('发布后重试全程保留原输出：目标文件指纹不变', pubFingerprint === pubFingerprintAfter);
+    assertTreeEqual('采纳/重试后发布输出仍与 T2 一致', T2, targetPub);
+
+    // ---- 6g：同一任务同时只允许一个进程执行（存活持锁 → 第二个进程码 6）----
+    const lockHandle = startCli([
+      'task', 'start', '--root', lib, '3', targetLock, '--id', 'task-lock-6',
+      '--hold-barrier', barrierLock, '--json',
+    ]);
+    const lockSeen = await waitFor(() => {
+      const t = runJson(['task', 'list', '--root', lib])?.tasks?.find((x: any) => x.id === 'task-lock-6');
+      return !!t && t.status === 'active' && t.pidAlive === true &&
+        existsSync(join(lib, 'tasks', 'task-lock-6', 'run.lock'));
+    }, 10_000);
+    check('后台任务已持有任务执行锁并停在屏障点（PID 存活）', lockSeen);
+    const concurrent = runCli(
+      ['task', 'resume', '--root', lib, 'task-lock-6', '--lock-timeout-ms', '600', '--json'],
+      15_000,
+    );
+    check('同一任务的第二个并发进程被拒绝：退出码 6（LOCK_TIMEOUT）',
+      concurrent.code === 6, `code=${concurrent.code} stdout=${concurrent.stdout.slice(0, 200)} stderr=${concurrent.stderr.slice(-200)}`);
+    let concJson: any = null;
+    try { concJson = JSON.parse(concurrent.stdout); } catch { /* 断言下面报 */ }
+    check('拒绝错误码为 LOCK_TIMEOUT 且指明持锁 PID',
+      concJson?.code === 'LOCK_TIMEOUT' && /pid=\d+/.test(concJson?.message ?? ''), concurrent.stdout.slice(0, 260));
+    check('并发被拒期间目标未创建', !existsSync(targetLock));
+
+    writeFileSync(barrierLock, 'release\n');
+    const lockExit = await waitChildClose(lockHandle, 20_000);
+    check('屏障放行后持锁任务正常完成（code 0、无信号）',
+      lockExit.code === 0 && lockExit.signal === null,
+      `exit=${lockExit.code} signal=${lockExit.signal}\n${lockHandle.output().slice(-400)}`);
+    assertTreeEqual('单飞任务正常发布的输出与 T2 一致', T2, targetLock);
+    const lockReplay = runJson(['task', 'resume', '--root', lib, 'task-lock-6']);
+    check('持锁任务完成后再 resume 返回幂等原结果',
+      lockReplay?.idempotentReplay === true && lockReplay?.target === resolve(targetLock) && lockReplay?.seq === 3,
+      JSON.stringify(lockReplay).slice(0, 200));
+  }
+
+  // =========================================================================
+  section('场景 7 / 7：取消回收 · 保护解除与跨任务共享保留 · 存活任务中断 · 任务损坏报告');
+  // =========================================================================
+  {
+    const s = join(WORK, 's7');
+    const lib = join(s, 'lib');
+    const SA = join(s, 'src-A'); // #1 任务 A 固定：a/only 100 + shared/x 120
+    const SB = join(s, 'src-B'); // #2 任务 B 固定：b/only 100 + b/extra 40 + shared/x（与 A 同字节）
+    const SG = join(s, 'src-G'); // #3 无关版本：g/junk 80
+    const SN = join(s, 'src-N'); // #4 容量 70 下保存：n/new 60，淘汰 #1/#2/#3
+    const barrierCancel = join(s, 'cancel.release.barrier');
+    const outA = join(s, 'out-A');
+    const outB = join(s, 'out-B');
+    const outLiveC = join(s, 'out-C-live');
+    const outCorrupt = join(s, 'out-corrupt');
+
+    makeTree(SA, [['a/only.bin', 100, 71], ['shared/x.bin', 120, 72]]);
+    makeTree(SB, [['b/only.bin', 100, 73], ['b/extra.bin', 40, 74]]);
+    mkdirSync(join(SB, 'shared'), { recursive: true });
+    writeFileSync(join(SB, 'shared', 'x.bin'), readFileSync(join(SA, 'shared', 'x.bin')));
+    makeTree(SG, [['g/junk.bin', 80, 75]]);
+    makeTree(SN, [['n/new.bin', 60, 76]]);
+    rmSync(barrierCancel, { force: true });
+
+    runCli(['init', '--root', lib, '--history-capacity', '1GiB', '--ingest-peak', '1GiB']);
+    const a0 = runJson(['save', '--root', lib, SA, '-m', 'A 旧大版本']);
+    const b0 = runJson(['save', '--root', lib, SB, '-m', 'B 含跨版本共享素材']);
+    const g0 = runJson(['save', '--root', lib, SG, '-m', 'G 无关版本']);
+    check('场景7：#1 SA / #2 SB / #3 SG 保存成功，SB 复用 SA 的 shared/x 一份载荷',
+      a0?.seq === 1 && b0?.seq === 2 && g0?.seq === 3 && b0?.reusedBlobs === 1 && b0?.newBlobs === 2,
+      JSON.stringify({ a: a0?.seq, b: b0?.seq, rb: b0?.reusedBlobs, nb: b0?.newBlobs }));
+
+    const hashAonly = sha256File(join(SA, 'a/only.bin'));
+    const hashShared = sha256File(join(SA, 'shared', 'x.bin'));
+    const hashBonly = sha256File(join(SB, 'b/only.bin'));
+    const hashBextra = sha256File(join(SB, 'b/extra.bin'));
+    const hashGjunk = sha256File(join(SG, 'g', 'junk.bin'));
+    const hashNnew = sha256File(join(SN, 'n', 'new.bin'));
+
+    // 两个任务分别在处理中途被强杀（任务记录均为 active，保护持续有效）
+    const killA = runCli(
+      ['task', 'start', '--root', lib, '1', outA, '--id', 'task-cancel-A', '--kill-after-files', '1', '--json'],
+      15_000,
+    );
+    check('演示④取消回收之前：任务 A 中途强杀（SIGKILL，已写 1 文件）', killA.signal === 'SIGKILL', `signal=${killA.signal}`);
+    const killB = runCli(
+      ['task', 'start', '--root', lib, '2', outB, '--id', 'task-keep-B', '--kill-after-files', '2', '--json'],
+      15_000,
+    );
+    check('任务 B 中途强杀（SIGKILL，已写 2 文件）', killB.signal === 'SIGKILL', `signal=${killB.signal}`);
+    const recA0 = runJson(['task', 'show', '--root', lib, 'task-cancel-A'])?.task;
+    const recB0 = runJson(['task', 'show', '--root', lib, 'task-keep-B'])?.task;
+    check('A/B 记录均 active，进度分别为 1/2 与 2/3',
+      recA0?.status === 'active' && recA0.verifiedPaths.length === 1 &&
+      recB0?.status === 'active' && recB0.verifiedPaths.length === 2,
+      `${recA0?.status}/${recA0?.verifiedPaths.length} ${recB0?.status}/${recB0?.verifiedPaths.length}`);
+    check('两个任务的工作暂存文件数分别为 1 与 2',
+      countFiles(join(lib, 'tasks', 'task-cancel-A', 'work')) === 1 &&
+      countFiles(join(lib, 'tasks', 'task-keep-B', 'work')) === 2);
+    check('两个任务的发布目标均不存在', !existsSync(outA) && !existsSync(outB));
+
+    // 容量收紧到 70B 后保存 SN：#1/#2/#3 全部淘汰，可见只剩 #4
+    runCli(['config', '--root', lib, '--history-capacity', '70']);
+    const nSave = runJson(['save', '--root', lib, SN, '-m', 'N 新终版']);
+    check('SN(#4) 保存成功并按最旧前缀淘汰 #1,#2,#3（容量 70B，自身 60B 合格）',
+      nSave?.seq === 4 && nSave.evicted.map((e: any) => e.seq).join(',') === '1,2,3' && nSave.dedupBytesAfter === 60,
+      JSON.stringify(nSave?.evicted));
+    check('淘汰后可见列表只剩 [#4]（A/B 固定的版本均已不在列表）',
+      JSON.stringify(runJson(['list', '--root', lib])?.versions?.map((v: any) => v.seq)) === '[4]');
+
+    // GC 第一次：A、B 两个 active 任务的载荷全保留；无任务引用的 G 被清理
+    const gc1 = runJson(['gc', '--root', lib]);
+    check('淘汰后 GC 清理无关 G 的 1 份 / 80B，根载荷保留 5 个（A×2 + B×3，shared 去重）',
+      gc1?.removedBlobs === 1 && gc1.removedBlobBytes === 80 && gc1.keptRootedBlobs === 5, JSON.stringify(gc1));
+    check('任务 A 所需 a/only(100B) 与共享 shared/x(120B) 仍在盘',
+      existsSync(blobFilePath(lib, hashAonly)) && existsSync(blobFilePath(lib, hashShared)));
+    check('任务 B 所需 b/only(100B)、b/extra(40B) 与共享 shared/x(120B) 仍在盘',
+      existsSync(blobFilePath(lib, hashBonly)) && existsSync(blobFilePath(lib, hashBextra)) &&
+      existsSync(blobFilePath(lib, hashShared)));
+    check('无关 G 的 junk.bin 载荷已删除', !existsSync(blobFilePath(lib, hashGjunk)));
+    check('当前可见 #4 的 n/new 载荷保留', existsSync(blobFilePath(lib, hashNnew)));
+
+    // 取消 A：清理暂存 + 解除 A 的回收保护
+    const cancelRun = runCli(['task', 'cancel', '--root', lib, 'task-cancel-A', '--json']);
+    check('演示④取消回收：task cancel A 退出码 0', cancelRun.code === 0, cancelRun.stderr);
+    const cancelJson = JSON.parse(cancelRun.stdout) as any;
+    check('取消报告 status=cancelled，清理 1 个暂存文件 / 100B',
+      cancelJson.ok === true && cancelJson.status === 'cancelled' &&
+      cancelJson.removedWorkFiles === 1 && cancelJson.removedWorkBytes === 100,
+      JSON.stringify(cancelJson));
+    check('取消后 A 的 work 暂存目录已清理', !existsSync(join(lib, 'tasks', 'task-cancel-A', 'work')));
+    const recACancelled = runJson(['task', 'show', '--root', lib, 'task-cancel-A'])?.task;
+    check('A 任务记录置为 cancelled 并带取消时间（GC 根集合不再包含它）',
+      recACancelled?.status === 'cancelled' && !!recACancelled.cancelledAt);
+    const cancelAgain = runCli(['task', 'cancel', '--root', lib, 'task-cancel-A', '--json']);
+    const cancelAgainJson = JSON.parse(cancelAgain.stdout) as any;
+    check('重复取消幂等：退出 0 且 alreadyCancelled=true',
+      cancelAgain.code === 0 && cancelAgainJson.alreadyCancelled === true);
+
+    // GC 第二次：A 专属 HA 无任何引用 → 回收；共享 HS 仍被 active 的 B 引用 → 保留
+    const gc2 = runJson(['gc', '--root', lib]);
+    check('取消 A 后 GC 回收其专属 a/only 1 份 / 100B',
+      gc2?.removedBlobs === 1 && gc2.removedBlobBytes === 100, JSON.stringify(gc2));
+    check('A 专属载荷 a/only 已删除', !existsSync(blobFilePath(lib, hashAonly)));
+    check('仍被其他任务 B 引用的共享载荷 shared/x 继续保留', existsSync(blobFilePath(lib, hashShared)));
+    check('B 的专属载荷 b/only、b/extra 继续保留',
+      existsSync(blobFilePath(lib, hashBonly)) && existsSync(blobFilePath(lib, hashBextra)));
+
+    // 续跑 B 直到成功：复用 2 个已校验文件，补拷 shared，发布并逐字节比对
+    const resumeB = runCli(['task', 'resume', '--root', lib, 'task-keep-B', '--json']);
+    check('任务 B 按身份续跑退出码 0', resumeB.code === 0, `${resumeB.stdout}\n${resumeB.stderr}`);
+    const rb = JSON.parse(resumeB.stdout) as any;
+    check('B 成功结果固定 #2：3 文件 / 260B，复用 2、新拷 1、attempts=2',
+      rb.ok === true && rb.seq === 2 && rb.fileCount === 3 && rb.bytes === 260 &&
+      rb.reusedFiles === 2 && rb.copiedFiles === 1 && rb.attempts === 2,
+      JSON.stringify({ f: rb.fileCount, b: rb.bytes, r: rb.reusedFiles, c: rb.copiedFiles, a: rb.attempts }));
+    assertTreeEqual('任务 B 发布输出与 SB 逐字节一致（含与 A 共享的 shared/x）', SB, outB);
+    check('B 记录已 published', runJson(['task', 'show', '--root', lib, 'task-keep-B'])?.task?.status === 'published');
+
+    // 已发布任务不能取消：TASK_STATE（码 4），原输出不受影响
+    const cancelPublished = runCli(['task', 'cancel', '--root', lib, 'task-keep-B', '--json']);
+    let cpJson: any = null;
+    try { cpJson = JSON.parse(cancelPublished.stdout); } catch { /* 断言报 */ }
+    check('取消已发布任务被拒绝（退出码 4 / TASK_STATE），输出保留',
+      cancelPublished.code === 4 && cpJson?.code === 'TASK_STATE' && existsSync(outB),
+      `code=${cancelPublished.code} stdout=${cancelPublished.stdout.slice(0, 200)}`);
+
+    // B 成功后其保护解除：GC 回收 B 的 3 份（含共享 HS，260B）；可见 #4 仍保留
+    const gc3 = runJson(['gc', '--root', lib]);
+    check('B 恢复成功后 GC 回收其固定的 3 份 / 260B（任务保护随成功解除）',
+      gc3?.removedBlobs === 3 && gc3.removedBlobBytes === 260, JSON.stringify(gc3));
+    check('B 的三份载荷（shared/x、b/only、b/extra）均已删除',
+      [hashShared, hashBonly, hashBextra].every((h) => !existsSync(blobFilePath(lib, h))));
+    check('当前可见 #4 的 n/new 载荷仍保留', existsSync(blobFilePath(lib, hashNnew)));
+
+    // ---- 存活任务的协作式取消：cancel 命令中断正在屏障等待的进程 ----
+    rmSync(barrierCancel, { force: true });
+    const liveC = startCli([
+      'task', 'start', '--root', lib, '4', outLiveC, '--id', 'task-cancel-live',
+      '--hold-barrier', barrierCancel, '--json',
+    ]);
+    const liveSeen = await waitFor(() => {
+      const t = runJson(['task', 'list', '--root', lib])?.tasks?.find((x: any) => x.id === 'task-cancel-live');
+      return !!t && t.status === 'active' && t.pidAlive === true;
+    }, 10_000);
+    check('存活任务 C 已启动并停在屏障点', liveSeen);
+    const cancelLive = runCli(['task', 'cancel', '--root', lib, 'task-cancel-live', '--json']);
+    check('对存活任务执行 cancel 命令退出码 0（取消标志落盘、暂存清理）', cancelLive.code === 0, cancelLive.stderr);
+    writeFileSync(barrierCancel, 'cancel\n');
+    const liveExit = await waitChildClose(liveC, 20_000);
+    check('被取消的运行进程以退出码 8（TASK_CANCELLED）结束，且不是被信号杀死',
+      liveExit.code === 8 && liveExit.signal === null,
+      `exit=${liveExit.code} signal=${liveExit.signal}\n${liveC.output().slice(-300)}`);
+    let liveOut: any = null;
+    try { liveOut = parseJsonLoose(liveC.output()); } catch { /* 断言报 */ }
+    check('运行进程输出结构化 TASK_CANCELLED 错误', liveOut?.code === 'TASK_CANCELLED', liveC.output().slice(-200));
+    check('被中断任务的目标目录从未创建', !existsSync(outLiveC));
+    const recLiveC = runJson(['task', 'show', '--root', lib, 'task-cancel-live'])?.task;
+    check('C 记录为 cancelled 且 work 暂存不存在',
+      recLiveC?.status === 'cancelled' && !existsSync(join(lib, 'tasks', 'task-cancel-live', 'work')));
+
+    // ---- 任务流水线损坏：报告受影响路径、目标不发布；修复载荷后续跑成功 ----
+    const nBlob = blobFilePath(lib, hashNnew);
+    const badBuf = readFileSync(nBlob);
+    badBuf[7] = (badBuf[7] ?? 0) ^ 0xff; // 位翻转：保持大小、破坏哈希
+    writeFileSync(nBlob, badBuf);
+    const corruptErr = runJsonExpectError(
+      ['task', 'start', '--root', lib, '4', outCorrupt, '--id', 'task-corrupt-7'],
+      3,
+      'CORRUPT_CONTENT',
+    );
+    const cFiles = corruptErr?.details?.corrupt ?? [];
+    check('任务损坏精确报告受影响路径 n/new.bin（hash-mismatch）',
+      cFiles.length === 1 && cFiles[0].path === 'n/new.bin' && cFiles[0].reason === 'hash-mismatch',
+      JSON.stringify(cFiles));
+    check('内容损坏时任务目标保持未发布', !existsSync(outCorrupt));
+    const recCorrupt = runJson(['task', 'show', '--root', lib, 'task-corrupt-7'])?.task;
+    check('损坏后任务仍为 active 并记录 lastError（修复后可续跑）',
+      recCorrupt?.status === 'active' && recCorrupt.lastError?.code === 'CORRUPT_CONTENT');
+    // 用源树完好字节修复同名内容寻址载荷
+    writeFileSync(nBlob, readFileSync(join(SN, 'n', 'new.bin')));
+    const healResume = runCli(['task', 'resume', '--root', lib, 'task-corrupt-7', '--json']);
+    check('修复载荷后任务续跑退出码 0', healResume.code === 0, `${healResume.stdout}\n${healResume.stderr}`);
+    const hr = JSON.parse(healResume.stdout) as any;
+    check('修复后续跑成功发布 #4（1 文件 / 60B，新复制 1）',
+      hr.ok === true && hr.seq === 4 && hr.bytes === 60 && hr.copiedFiles === 1, JSON.stringify(hr));
+    assertTreeEqual('损坏修复后任务输出与 SN 逐字节一致', SN, outCorrupt);
+    const checkAfterTask = runCli(['check', '--root', lib, '--json']);
+    check('修复后全库 check 退出 0 且 ok=true',
+      checkAfterTask.code === 0 && JSON.parse(checkAfterTask.stdout).ok === true, checkAfterTask.stdout.slice(0, 200));
+  }
+
+  // =========================================================================
   // 总结
   // =========================================================================
   const elapsed = ((Date.now() - startedAt) / 1000).toFixed(1);
@@ -722,7 +1114,8 @@ async function main(): Promise<number> {
     console.log(`${'═'.repeat(72)}\nVERIFY FAILED\n`);
     return 1;
   }
-  console.log('全部断言通过 ✅  快照库的保存/列表/恢复/淘汰/峰值/GC/多进程/损坏/崩溃契约均成立。');
+  console.log('全部断言通过 ✅  快照库的保存/列表/恢复/淘汰/峰值/GC/多进程/损坏/崩溃契约，');
+  console.log('          以及可续跑恢复任务的固定目标/强杀续跑复用/淘汰保护/单进程互斥/发布幂等重试/取消回收契约均成立。');
   console.log(`可检查的工作目录: ${WORK}`);
   console.log(`${'═'.repeat(72)}\nVERIFY PASSED\n`);
   return 0;

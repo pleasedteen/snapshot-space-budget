@@ -169,25 +169,39 @@ export interface Accounting {
   liveBlobBytes: number;
   /** 仅被活跃租约（如进行中的恢复）固定的载荷字节 */
   leasePinnedBytes: number;
-  /** 既无可见版本引用、也无租约固定的载荷字节（淘汰未回收 + 孤儿） */
+  /** 仅被 active 恢复任务固定的载荷字节（版本可能已淘汰、进程可能已被杀） */
+  taskPinnedBytes: number;
+  taskPinnedBlobCount: number;
+  /** 既无可见版本引用、也无租约/任务固定的载荷字节（淘汰未回收 + 孤儿） */
   garbageBytes: number;
   garbageBlobCount: number;
 }
 
 /** 汇总两套容量账，供 stats/演示/验证断言使用。 */
-export function accounting(root: string, meta: LibraryMeta): Accounting {
+export function accounting(
+  root: string,
+  meta: LibraryMeta,
+  /** active 恢复任务固定的哈希 -> 大小（由 tasks 子系统扫描任务记录得到） */
+  taskPins?: Map<string, number>,
+): Accounting {
   const scan = scanContent(root);
   const visible = visibleBlobMap(meta);
   const pinned = leaseBlobSet(meta);
+  const tasks = taskPins ?? new Map<string, number>();
 
   let liveBlobBytes = 0;
   let leasePinnedBytes = 0;
+  let taskPinnedBytes = 0;
+  let taskPinnedBlobCount = 0;
   let garbageBytes = 0;
   let garbageBlobCount = 0;
 
   for (const b of scan.blobs) {
     if (visible.has(b.hash)) liveBlobBytes += b.size;
-    else if (pinned.has(b.hash)) leasePinnedBytes += b.size;
+    else if (tasks.has(b.hash)) {
+      taskPinnedBytes += b.size;
+      taskPinnedBlobCount++;
+    } else if (pinned.has(b.hash)) leasePinnedBytes += b.size;
     else {
       garbageBytes += b.size;
       garbageBlobCount++;
@@ -208,6 +222,8 @@ export function accounting(root: string, meta: LibraryMeta): Accounting {
     peakRemaining: Math.max(0, meta.config.ingestPeak - scan.contentTotal),
     liveBlobBytes,
     leasePinnedBytes,
+    taskPinnedBytes,
+    taskPinnedBlobCount,
     garbageBytes,
     garbageBlobCount,
   };

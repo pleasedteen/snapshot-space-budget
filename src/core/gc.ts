@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { resolvePaths, withMetaLock } from './library.js';
 import { leaseBlobSet, scanContent, visibleBlobMap } from './capacity.js';
 import { reapDeadLeases } from './leases.js';
+import { activeTaskBlobSet } from './tasks.js';
 import { nowIso } from './fs-util.js';
 import type { GcReport } from './types.js';
 
@@ -10,10 +11,12 @@ import type { GcReport } from './types.js';
  * 回收不再使用的内容。
  *
  * 根集合 = 所有可见版本引用的哈希 ∪ 所有活跃租约固定的哈希
- * （进行中的保存已提升载荷、进行中的恢复固定的版本，包括已被淘汰的版本）。
+ * （进行中的保存已提升载荷、进行中的恢复固定的版本，包括已被淘汰的版本）
+ * ∪ 所有 active 状态恢复任务固定的哈希（跨强杀续跑，保护不依赖进程 PID）。
  * 不在根集合中的 blobs/ 文件删除；staging/ 下不属于活跃 save 租约的目录/散文件删除
- * （含强制终止留下的暂存）。先在元数据锁内确定根与清单并完成删除，
- * 因此与并发保存/恢复之间不存在“根集合快照过期”的窗口。
+ * （含强制终止留下的暂存）。任务工作目录 tasks/<id>/work 由任务子系统自行管理
+ * （取消时清理、发布时 rename），GC 不触碰。先在元数据锁内确定根与清单并完成删除，
+ * 因此与并发保存/恢复/任务创建之间不存在“根集合快照过期”的窗口。
  *
  * `dryRun` 只统计不删除。
  */
@@ -26,6 +29,9 @@ export function runGc(root: string, options: { dryRun?: boolean } = {}): GcRepor
 
     const roots = new Set<string>(visibleBlobMap(meta).keys());
     for (const h of leaseBlobSet(meta)) roots.add(h);
+    // 可续跑恢复任务：active 任务固定的版本即使已被淘汰，其载荷也必须保留；
+    // 任务成功发布或取消后记录不再是 active，保护随之解除。
+    for (const h of activeTaskBlobSet(root)) roots.add(h);
 
     const scan = scanContent(root);
 

@@ -16,11 +16,20 @@ import { runSave } from './core/save.js';
 import { runRestore } from './core/restore.js';
 import { runGc } from './core/gc.js';
 import { runCheck } from './core/check.js';
+import {
+  cancelRestoreTask,
+  createRestoreTask,
+  listTaskRecords,
+  loadTaskRecord,
+  runRestoreTask,
+  activeTaskBlobMap,
+} from './core/tasks.js';
 import { accounting, historyDedupBytes } from './core/capacity.js';
 import { describeLeases } from './core/leases.js';
-import { formatBytes, parseSize } from './core/fs-util.js';
+import { formatBytes, isPidAlive, parseSize } from './core/fs-util.js';
 import { SnapshotError } from './core/types.js';
-import type { FaultMode, GcReport, SaveReport } from './core/types.js';
+import type { FaultMode, GcReport, RestoreTaskResult, SaveReport } from './core/types.js';
+import type { RunTaskOptions } from './core/tasks.js';
 
 // ---------------------------------------------------------------------------
 // 参数解析
@@ -35,9 +44,11 @@ interface ParsedArgs {
 const VALUE_FLAGS = new Set([
   'root', 'r', 'message', 'm', 'history-capacity', 'ingest-peak',
   'hold-ms', 'hold-barrier', 'fault',
+  // 可续跑恢复任务
+  'id', 'i', 'kill-after-files', 'lock-timeout-ms',
 ]);
-const BOOL_FLAGS = new Set(['json', 'dry-run', 'help', 'h', 'force']);
-const FLAG_ALIAS: Record<string, string> = { r: 'root', m: 'message', h: 'help' };
+const BOOL_FLAGS = new Set(['json', 'dry-run', 'help', 'h', 'force', 'crash-after-publish']);
+const FLAG_ALIAS: Record<string, string> = { r: 'root', m: 'message', h: 'help', i: 'id' };
 
 function parseArgs(argv: string[]): ParsedArgs {
   const [commandRaw, ...rest] = argv;
@@ -113,14 +124,15 @@ function printError(err: unknown, asJson: boolean): number {
     } else {
       process.stderr.write(`\n✗ [${err.code}] ${err.message}\n`);
       if (err.code === 'CORRUPT_CONTENT' && err.details && typeof err.details === 'object') {
-        const d = err.details as { target?: string; corrupt?: Array<{ path: string; reason: string; expectedHash: string; actualHash?: string; expectedSize: number; actualSize?: number }> };
+        const d = err.details as { target?: string; corrupt?: Array<{ path: string; reason: string; hash?: string; expectedHash?: string; actualHash?: string; expectedSize: number; actualSize?: number }> };
         if (d.target) process.stderr.write(`  未发布目标: ${d.target}\n`);
         for (const c of d.corrupt ?? []) {
-          process.stderr.write(`  - ${c.path} [${c.reason}] 期望 ${c.expectedHash.slice(0, 12)}… / ${c.expectedSize} B`);
-          if (c.actualHash) process.stderr.write(`，实际 ${c.actualHash.slice(0, 12)}… / ${c.actualSize ?? '?'} B`);
+          const expectedHash = c.expectedHash ?? c.hash ?? '?';
+          process.stderr.write(`  - ${c.path} [${c.reason}] 期望 ${expectedHash.slice(0, 12)}… / ${c.expectedSize} B`);
+          if (c.actualHash) process.stderr.write(`，实际 ${String(c.actualHash).slice(0, 12)}… / ${c.actualSize ?? '?'} B`);
           process.stderr.write('\n');
         }
-        process.stderr.write('  其他完好版本仍可恢复。\n');
+        process.stderr.write('  其他完好版本/任务仍可恢复；修复载荷后可续跑任务。\n');
       }
     }
     return exitCodeFor(err.code);
@@ -150,6 +162,11 @@ function exitCodeFor(code: SnapshotError['code']): number {
       return 6;
     case 'CONFIG_INVALID':
       return 7;
+    case 'TASK_CANCELLED':
+      return 8;
+    case 'TASK_NOT_FOUND':
+    case 'TASK_STATE':
+      return 4;
     default:
       return 1;
   }
@@ -212,8 +229,21 @@ const HELP = `
       列出当前可见的已提交版本（已被历史容量淘汰的版本不在其中）
   restore <版本> <新目标目录> [--hold-ms <毫秒>] [--hold-barrier <文件>] [--json]
       按原相对路径与字节把指定版本恢复到新目录；版本可用 latest、序号(如 1 或 v1)或 ID 前缀
+  task start <版本> <新目标目录> [--id <任务ID>] [故障/暂停选项] [--json]
+      大版本可续跑恢复：启动时从当前可见列表选定版本并固定版本清单与目标；
+      任务身份为 --id 或自动生成的 task-<随机>；进程被 kill -9 后用 task resume 续跑，
+      已写入且重新校验通过的文件直接复用；同一任务同时只允许一个进程执行
+  task resume <任务ID> [故障/暂停选项] [--json]
+      按任务身份续跑（或重放已发布任务的原成功结果，输出保持不变）
+  task cancel <任务ID> [--json]
+      取消任务：清理 tasks/<id>/work 暂存并解除该任务的 GC 保护；
+      仍被其他 active 任务引用的载荷继续保留；已发布任务不可取消
+  task list [--json]
+      列出全部恢复任务（状态/固定版本/进度/PID 存活）
+  task show <任务ID> [--json]
+      查看任务完整记录与成功结果
   gc [--dry-run] [--json]
-      回收不再被可见版本或进行中保存/恢复租约使用的载荷与残留暂存
+      回收不再被可见版本、活跃租约或 active 恢复任务使用的载荷与残留暂存
   leases [--json]
       查看当前跨进程租约（暂停的恢复、进行中的保存）
   stats [--json]
@@ -229,6 +259,12 @@ const HELP = `
   历史容量 = 所有可见版本去重内容字节；超限时从最旧版本起淘汰最少的版本。
   入库峰值 = 保存全程库内容区（正式载荷 + 落盘暂存 + 已淘汰未回收载荷）的物理字节上限，
             每份副本按原始字节计；源目录、恢复输出、元数据不计。
+
+恢复任务（task）语义:
+  任务记录在 tasks/<id>/task.json（原子发布），工作文件在 tasks/<id>/work/；
+  active 任务固定的载荷即使版本已淘汰也受 GC 保护，直到发布成功或被 cancel；
+  发布为同文件系统内一次 rename 到固定新目录；发布后重试返回原结果且不改动原输出；
+  退出码 8 = 任务被取消/中断；退出码 6 = 同任务已有存活进程执行（单进程互斥）。
 `;
 
 function cmdInit(args: ParsedArgs): number {
@@ -345,6 +381,165 @@ function cmdRestore(args: ParsedArgs, asJson: boolean): number {
   return 0;
 }
 
+// ---------------------------------------------------------------------------
+// 可续跑恢复任务（task 命令组）
+// ---------------------------------------------------------------------------
+
+function parseTaskRunOptions(args: ParsedArgs): RunTaskOptions {
+  const holdMsRaw = flagString(args.flags, 'hold-ms');
+  const holdMs = holdMsRaw !== undefined ? Number(holdMsRaw) : undefined;
+  if (holdMs !== undefined && (!Number.isFinite(holdMs) || holdMs < 0)) {
+    throw new SnapshotError('BAD_ARGS', `--hold-ms 必须是非负毫秒数: ${holdMsRaw}`);
+  }
+  let killAfterFiles: number | undefined;
+  const killRaw = flagString(args.flags, 'kill-after-files');
+  if (killRaw !== undefined) {
+    killAfterFiles = Number(killRaw);
+    if (!Number.isInteger(killAfterFiles) || killAfterFiles <= 0) {
+      throw new SnapshotError('BAD_ARGS', `--kill-after-files 必须是正整数: ${killRaw}`);
+    }
+  }
+  let lockTimeoutMs: number | undefined;
+  const lockRaw = flagString(args.flags, 'lock-timeout-ms');
+  if (lockRaw !== undefined) {
+    lockTimeoutMs = Number(lockRaw);
+    if (!Number.isFinite(lockTimeoutMs) || lockTimeoutMs < 0) {
+      throw new SnapshotError('BAD_ARGS', `--lock-timeout-ms 必须是非负毫秒数: ${lockRaw}`);
+    }
+  }
+  return {
+    holdMs,
+    holdBarrier: flagString(args.flags, 'hold-barrier'),
+    killAfterFiles,
+    crashAfterPublish: flagBool(args.flags, 'crash-after-publish'),
+    lockTimeoutMs,
+  };
+}
+
+function printTaskResultHuman(r: RestoreTaskResult): void {
+  const lines = [
+    `\n✔ 恢复任务 ${r.taskId} 已发布`,
+    `  固定版本: #${r.seq}（${r.id}）${r.versionMessage ? ` ${r.versionMessage}` : ''}`,
+    `  目标目录: ${r.target}`,
+    `  文件 ${r.fileCount} 个，共 ${formatBytes(r.bytes)}，相对路径与字节与固定版本一致。`,
+    `  累计执行 ${r.attempts} 次；本次复用重新校验通过的文件 ${r.reusedFiles} 个、新复制 ${r.copiedFiles} 个。`,
+  ];
+  if (r.adoptedAfterPublishCrash) {
+    lines.push('  检测到发布已完成但结果曾丢失（进程在发布后被杀）：已采纳原发布结果。');
+  }
+  if (r.idempotentReplay) {
+    lines.push('  该任务此前已发布：重试返回原成功结果，原输出目录与字节保持不变。');
+  }
+  process.stdout.write(lines.join('\n') + '\n');
+}
+
+function taskListItem(rec: import('./core/types.js').RestoreTaskRecord): Record<string, unknown> {
+  return {
+    id: rec.id,
+    status: rec.status,
+    createdAt: rec.createdAt,
+    updatedAt: rec.updatedAt,
+    pid: rec.pid,
+    pidAlive: rec.pid !== null && isPidAlive(rec.pid),
+    attempts: rec.attempts,
+    seq: rec.pin.seq,
+    versionId: rec.pin.id,
+    versionMessage: rec.pin.message,
+    target: rec.target,
+    fileCount: rec.pin.files.length,
+    verifiedCount: rec.verifiedPaths.length,
+    cancelledAt: rec.cancelledAt ?? null,
+    publishedAt: rec.publishedAt ?? null,
+    result: rec.result ? { ...rec.result } : null,
+    lastError: rec.lastError
+      ? { code: rec.lastError.code, message: rec.lastError.message, at: rec.lastError.at }
+      : null,
+  };
+}
+
+function cmdTask(args: ParsedArgs, asJson: boolean): number {
+  const root = resolveRoot(args);
+  const sub = args.positionals[0] ?? 'list';
+  const rest = args.positionals.slice(1);
+
+  switch (sub) {
+    case 'start': {
+      const selector = rest[0];
+      const target = rest[1];
+      if (!selector || !target) {
+        throw new SnapshotError('BAD_ARGS', 'task start 需要两个参数: task start <版本> <新目标目录> [--id <任务ID>]');
+      }
+      const rec = createRestoreTask(root, selector, target, { id: flagString(args.flags, 'id') });
+      const result = runRestoreTask(root, rec.id, parseTaskRunOptions(args));
+      if (asJson) emitJson(result);
+      else printTaskResultHuman(result);
+      return 0;
+    }
+    case 'resume':
+    case 'retry': {
+      const taskId = rest[0];
+      if (!taskId) throw new SnapshotError('BAD_ARGS', 'task resume 需要任务 ID: task resume <任务ID>');
+      const result = runRestoreTask(root, taskId, parseTaskRunOptions(args));
+      if (asJson) emitJson(result);
+      else printTaskResultHuman(result);
+      return 0;
+    }
+    case 'cancel':
+    case 'abort': {
+      const taskId = rest[0];
+      if (!taskId) throw new SnapshotError('BAD_ARGS', 'task cancel 需要任务 ID: task cancel <任务ID>');
+      const report = cancelRestoreTask(root, taskId);
+      if (asJson) emitJson(report);
+      else {
+        process.stdout.write(
+          `\n🛑 任务 ${report.taskId} 已取消${report.alreadyCancelled ? '（此前已取消，本次为幂等确认）' : ''}\n` +
+            `  取消时间: ${report.cancelledAt}\n` +
+            `  已清理任务暂存: ${report.removedWorkFiles} 个文件 / ${formatBytes(report.removedWorkBytes)}\n` +
+            `  该任务的回收保护已解除；仍被其他 active 任务引用的载荷继续保留。\n`,
+        );
+      }
+      return 0;
+    }
+    case 'list':
+    case 'ls': {
+      const recs = listTaskRecords(root);
+      if (asJson) {
+        emitJson({ ok: true, root, tasks: recs.map(taskListItem) });
+        return 0;
+      }
+      process.stdout.write(`\n恢复任务（库: ${root}）\n`);
+      if (recs.length === 0) {
+        process.stdout.write('  （无任务；用 `task start <版本> <新目录>` 发起可续跑大版本恢复）\n');
+        return 0;
+      }
+      for (const rec of recs) {
+        const state =
+          rec.status === 'active'
+            ? `进行中/待续跑（pid=${rec.pid ?? '-'}${rec.pid !== null && isPidAlive(rec.pid) ? ' 存活' : ' 进程已死，可 task resume'}）`
+            : rec.status === 'published'
+              ? `已发布 @ ${(rec.publishedAt ?? '').replace('T', ' ').slice(0, 19)}`
+              : `已取消 @ ${(rec.cancelledAt ?? '').replace('T', ' ').slice(0, 19)}`;
+        process.stdout.write(
+          `  - ${rec.id} [${rec.status}] 固定 #${rec.pin.seq} ${rec.pin.message} → ${rec.target}\n` +
+            `    ${state}；校验进度 ${rec.verifiedPaths.length}/${rec.pin.files.length}；累计执行 ${rec.attempts} 次；` +
+            `更新于 ${rec.updatedAt.replace('T', ' ').slice(0, 19)}\n`,
+        );
+      }
+      return 0;
+    }
+    case 'show': {
+      const taskId = rest[0];
+      if (!taskId) throw new SnapshotError('BAD_ARGS', 'task show 需要任务 ID: task show <任务ID>');
+      const rec = loadTaskRecord(root, taskId);
+      if (asJson) emitJson({ ok: true, task: rec });
+      else process.stdout.write(`\n任务 ${rec.id}（${rec.status}）\n${JSON.stringify(taskListItem(rec), null, 2)}\n`);
+      return 0;
+    }
+    default:
+      throw new SnapshotError('BAD_ARGS', `未知 task 子命令: ${sub}（可用: start / resume / cancel / list / show）`);
+  }
+}
+
 function cmdGc(args: ParsedArgs, asJson: boolean): number {
   const root = resolveRoot(args);
   const report = runGc(root, { dryRun: flagBool(args.flags, 'dry-run') });
@@ -381,19 +576,21 @@ function cmdLeases(args: ParsedArgs, asJson: boolean): number {
 function cmdStats(args: ParsedArgs, asJson: boolean): number {
   const root = resolveRoot(args);
   const meta = loadMeta(root);
-  const a = accounting(root, meta);
+  const taskPins = activeTaskBlobMap(root);
+  const a = accounting(root, meta, taskPins);
   if (asJson) {
-    emitJson({ ok: true, root, versions: meta.versions.length, evicted: meta.evictions.length, leases: meta.leases.length, accounting: a });
+    emitJson({ ok: true, root, versions: meta.versions.length, evicted: meta.evictions.length, leases: meta.leases.length, activeTasks: listTaskRecords(root).filter((t) => t.status === 'active').length, accounting: a });
     return 0;
   }
   const pct = (used: number, cap: number) => (cap > 0 ? `${((used / cap) * 100).toFixed(1)}%` : 'n/a');
   process.stdout.write(`\n📊 库容量账（${root}）\n`);
-  process.stdout.write(`  可见版本: ${meta.versions.length} 个；累计淘汰记录: ${meta.evictions.length} 条；活跃租约: ${meta.leases.length}\n`);
+  process.stdout.write(`  可见版本: ${meta.versions.length} 个；累计淘汰记录: ${meta.evictions.length} 条；活跃租约: ${meta.leases.length}；active 恢复任务: ${listTaskRecords(root).filter((t) => t.status === 'active').length}\n`);
   process.stdout.write(`  历史容量: ${formatBytes(a.historyUsed)} / ${formatBytes(a.historyCapacity)}（${pct(a.historyUsed, a.historyCapacity)}，剩余 ${formatBytes(a.historyRemaining)}）\n`);
   process.stdout.write(`  入库峰值: 内容区 ${formatBytes(a.contentTotal)} / ${formatBytes(a.ingestPeak)}（${pct(a.contentTotal, a.ingestPeak)}，剩余 ${formatBytes(a.peakRemaining)}）\n`);
   process.stdout.write(
     `    ├ 正式载荷 ${a.blobFileCount} 份 / ${formatBytes(a.blobBytesOnDisk)}` +
-      `（可见版本引用 ${formatBytes(a.liveBlobBytes)}；租约固定 ${formatBytes(a.leasePinnedBytes)}；可回收垃圾 ${formatBytes(a.garbageBytes)} / ${a.garbageBlobCount} 份）\n`,
+      `（可见版本引用 ${formatBytes(a.liveBlobBytes)}；租约固定 ${formatBytes(a.leasePinnedBytes)}；` +
+      `任务固定 ${formatBytes(a.taskPinnedBytes)} / ${a.taskPinnedBlobCount} 份；可回收垃圾 ${formatBytes(a.garbageBytes)} / ${a.garbageBlobCount} 份）\n`,
   );
   process.stdout.write(`    └ 落盘暂存 ${a.stagingFileCount} 个 / ${formatBytes(a.stagingBytes)}（计入入库峰值）\n`);
   if (meta.lastGcAt) process.stdout.write(`  上次 GC: ${meta.lastGcAt.replace('T', ' ').slice(0, 19)}\n`);
@@ -468,6 +665,9 @@ function main(argv: string[]): number {
         return cmdList(args, asJson);
       case 'restore':
         return cmdRestore(args, asJson);
+      case 'task':
+      case 'tasks':
+        return cmdTask(args, asJson);
       case 'gc':
         return cmdGc(args, asJson);
       case 'leases':

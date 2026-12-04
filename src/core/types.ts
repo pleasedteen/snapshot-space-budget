@@ -157,6 +157,93 @@ export interface CheckReport {
   corrupt: Array<{ kind: 'blob' | 'reference'; location: string; hash?: string; detail: string }>;
 }
 
+// ---------------------------------------------------------------------------
+// 可续跑恢复任务（大版本恢复）
+// ---------------------------------------------------------------------------
+
+/**
+ * 恢复任务生命周期：
+ * - active    已创建、尚未成功发布（含进程被强杀后的待续跑状态）；其固定载荷受 GC 保护；
+ * - published 全部文件校验通过并已一次性发布到固定目标，结果永久保留，重试原样返回；
+ * - cancelled 用户取消/中断：工作暂存已清理，GC 保护已解除（仍被其他任务引用的载荷保留）。
+ */
+export type RestoreTaskStatus = 'active' | 'published' | 'cancelled';
+
+/** 任务成功结果；发布后应答丢失时，重试返回的就是这份原结果。 */
+export interface RestoreTaskResult {
+  ok: true;
+  taskId: string;
+  /** 固定版本的序号/ID/说明（启动时从当前可见列表选定，之后版本被淘汰也不变） */
+  seq: number;
+  id: string;
+  versionMessage: string;
+  /** 固定的发布目标绝对路径（续跑/重试都使用它，不接受新目标） */
+  target: string;
+  fileCount: number;
+  bytes: number;
+  publishedAt: string;
+  /** 该任务累计执行次数（首次 start 为 1，每次 resume +1） */
+  attempts: number;
+  /** 最后一次执行中复用（已写入且重新校验通过）的文件数 */
+  reusedFiles: number;
+  /** 最后一次执行中从载荷新复制的文件数 */
+  copiedFiles: number;
+  /** 是否为“发布 rename 已完成、结果未落盘”的崩溃后采纳 */
+  adoptedAfterPublishCrash?: boolean;
+  /** 本次调用是否为已发布任务的幂等重放（返回原成功结果） */
+  idempotentReplay?: boolean;
+}
+
+/** 任务最近一次失败的记录（损坏等；任务仍为 active，修复后续跑）。 */
+export interface TaskLastError {
+  code: string;
+  message: string;
+  at: string;
+  corrupt?: RestoreCorruptFile[];
+}
+
+/**
+ * 一个可跨进程、跨强杀续跑的恢复任务的持久化身份与状态。
+ * 记录原子发布到 tasks/<taskId>/task.json；任务工作文件在 tasks/<taskId>/work/，
+ * 每个已写入文件续跑时都会重新计算 sha256+大小，通过才复用。
+ */
+export interface RestoreTaskRecord {
+  format: 1;
+  id: string;
+  status: RestoreTaskStatus;
+  createdAt: string;
+  updatedAt: string;
+  /** 最近一次执行进程 PID（仅用于展示；任务保护不依赖该 PID 存活） */
+  pid: number | null;
+  attempts: number;
+  /** 启动时从当前可见列表选定并固定的版本完整清单 */
+  pin: RestorePin;
+  /** 固定的目标目录绝对路径 */
+  target: string;
+  /** 任务工作暂存目录（库内，与载荷同一文件系统，便于最后原子 rename 发布） */
+  workDir: string;
+  /** 已写入且校验通过的相对路径（按版本清单顺序） */
+  verifiedPaths: string[];
+  lastRun?: { reusedFiles: number; copiedFiles: number; at: string };
+  result?: RestoreTaskResult;
+  publishedAt?: string;
+  cancelledAt?: string;
+  cancelReason?: string;
+  lastError?: TaskLastError;
+}
+
+/** `task cancel` 的报告。 */
+export interface TaskCancelReport {
+  ok: true;
+  taskId: string;
+  status: 'cancelled';
+  cancelledAt: string;
+  /** 本次取消是否只是幂等确认（之前已取消） */
+  alreadyCancelled: boolean;
+  removedWorkFiles: number;
+  removedWorkBytes: number;
+}
+
 /** 带稳定错误码的业务异常，CLI 据此选择退出码。 */
 export class SnapshotError extends Error {
   constructor(
@@ -171,7 +258,10 @@ export class SnapshotError extends Error {
       | 'TARGET_EXISTS'
       | 'CORRUPT_CONTENT'
       | 'LOCK_TIMEOUT'
-      | 'CONFIG_INVALID',
+      | 'CONFIG_INVALID'
+      | 'TASK_NOT_FOUND'
+      | 'TASK_STATE'
+      | 'TASK_CANCELLED',
     message: string,
     public readonly details?: unknown,
   ) {
