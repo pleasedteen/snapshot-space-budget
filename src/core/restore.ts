@@ -1,7 +1,8 @@
-import { existsSync, mkdirSync, rmSync, renameSync, copyFileSync } from 'node:fs';
+import { existsSync, mkdirSync, rmSync, copyFileSync } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
 import { resolvePaths, withMetaLock } from './library.js';
 import { hashFile, randomId, sleepMs, validateRelativePath } from './fs-util.js';
+import { claimTargetLock, publishRestoredTree } from './restore-publish.js';
 import { SnapshotError } from './types.js';
 import type { RestoreCorruptFile, RestoreReport, VersionRecord } from './types.js';
 
@@ -35,40 +36,55 @@ export interface RestoreOptions {
   holdMs?: number;
   /** 若提供该屏障文件路径，暂停期间轮询到文件出现即提前继续 */
   holdBarrier?: string;
+  /** 故障注入：发布前/发布后强杀进程（验证崩溃恢复与 GC 归属清理） */
+  fault?: 'none' | 'crash-restore-before-publish' | 'crash-restore-after-publish';
 }
 
 /**
  * 恢复指定版本到一个“新目录”。
  *
  * 流程：
- * 1. 在元数据锁内解析当前可见版本并写入 restore 租约（固定完整文件清单与哈希）。
- *    此后即使该版本被其他进程淘汰，本恢复仍按租约里的清单读完。
- * 2. 在目标的同级临时目录中逐文件复制并校验哈希；收集全部损坏文件。
- * 3. 任一文件损坏：删除临时目录、发布 CORRUPT_CONTENT（含受影响路径），
+ * 1. 快速预检目标路径不存在（权威判定在第 5 步的不覆盖发布，杜绝与并发进程的竞态）。
+ * 2. 在元数据锁内解析当前可见版本并写入 restore 租约（固定完整文件清单、哈希与
+ *    目标/临时目录路径，供 GC 判定崩溃半成品归属）。此后即使该版本被其他进程淘汰，
+ *    本恢复仍按租约里的清单读完。
+ * 3. 在目标的同级临时目录中逐文件复制并校验哈希；收集全部损坏文件。
+ * 4. 任一文件损坏：删除临时目录、发布 CORRUPT_CONTENT（含受影响路径），
  *    目标目录始终不会被创建/发布；其他版本不受影响。
- * 4. 全部完好后用一次 rename 把临时目录原子发布为目标目录。
- * 5. 无论成败都撤销租约并清理临时目录。
+ * 5. 持有跨库目标仲裁锁（同路径即使来自不同库也互斥），用一次“不覆盖”原子改名发布：
+ *    争用同一路径最多一个成功；目标被任何进程抢先创建（即使为空）也原样保留并返回
+ *    TARGET_EXISTS；胜方整棵目录树一次可见。
+ * 6. 无论成败都撤销租约、释放仲裁锁并清理临时目录。
  */
 export function runRestore(root: string, selector: string, targetDir: string, options: RestoreOptions = {}): RestoreReport {
   const p = resolvePaths(root);
   const targetAbs = resolve(targetDir);
+  const fault = options.fault ?? 'none';
 
-  // 目标必须是尚不存在的新目录，保证“未发布”语义与原子 rename 不覆盖
+  // 快速预检（权威的不覆盖判定在 claim 锁内的发布步骤完成；两处语义一致：即使为空也保留）
   if (existsSync(targetAbs)) {
-    throw new SnapshotError('TARGET_EXISTS', `目标目录已存在: ${targetAbs}。请指定一个不存在的新目录。`);
+    throw new SnapshotError(
+      'TARGET_EXISTS',
+      `目标路径已存在且已被其他进程抢先创建（恢复发布采用不覆盖语义，即使为空目录也原样保留）: ${targetAbs}。` +
+        '本次恢复未发布，请指定另一个不存在的新目录。',
+      { target: targetAbs },
+    );
   }
   mkdirSync(dirname(targetAbs), { recursive: true });
 
   // 1) 解析版本 + 建立固定租约（同一元数据事务内完成，避免“解析后被淘汰”的窗口）
+  const leaseId = `lease-${randomId()}`;
+  const tmpDir = `${dirname(targetAbs)}/.${basename(targetAbs)}.restore-${leaseId}-tmp`;
   const pinned = withMetaLock(root, (meta) => {
     const version = resolveVersion(meta.versions, selector);
-    const leaseId = `lease-${randomId()}`;
     meta.leases.push({
       id: leaseId,
       kind: 'restore',
       pid: process.pid,
       createdAt: new Date().toISOString(),
       blobs: version.files.map((f) => f.hash),
+      target: targetAbs,
+      tmpDir,
       restore: {
         seq: version.seq,
         id: version.id,
@@ -77,12 +93,11 @@ export function runRestore(root: string, selector: string, targetDir: string, op
         files: version.files.map((f) => ({ ...f })),
       },
     });
-    return { leaseId, version };
+    return version;
   });
 
-  const leaseId = pinned.leaseId;
-  const pin = pinned.version;
-  const tmpDir = `${dirname(targetAbs)}/.${basename(targetAbs)}.restore-${leaseId}-tmp`;
+  const pin = pinned;
+  let claim: ReturnType<typeof claimTargetLock> | null = null;
 
   try {
     // 2) 暂停点：租约已生效、版本已固定；此时其他进程可以保存/回收，
@@ -149,7 +164,7 @@ export function runRestore(root: string, selector: string, targetDir: string, op
       }
     }
 
-    // 3) 损坏：目标保持未发布
+    // 3) 损坏：报告受影响路径，目标保持未发布
     if (corrupt.length > 0) {
       rmSync(tmpDir, { recursive: true, force: true });
       throw new SnapshotError(
@@ -159,8 +174,22 @@ export function runRestore(root: string, selector: string, targetDir: string, op
       );
     }
 
-    // 4) 原子发布
-    renameSync(tmpDir, targetAbs);
+    // 4) 故障注入：发布前被 kill -9（临时目录、仲裁锁、死租约均残留，等 GC 按归属清理）
+    if (fault === 'crash-restore-before-publish') {
+      claim = claimTargetLock(targetAbs);
+      process.kill(process.pid, 'SIGKILL');
+      throw new Error('fault injection did not terminate');
+    }
+
+    // 5) 跨库仲裁 + 原子不覆盖发布（同路径争用最多一个成功；抢先目标即使为空也保留）
+    claim = claimTargetLock(targetAbs);
+    publishRestoredTree(tmpDir, targetAbs);
+
+    // 故障注入：发布成功后、清理前被 kill -9（已发布目标必须原样保留，GC 只清锁与租约）
+    if (fault === 'crash-restore-after-publish') {
+      process.kill(process.pid, 'SIGKILL');
+      throw new Error('fault injection did not terminate');
+    }
 
     return {
       ok: true,
@@ -172,11 +201,16 @@ export function runRestore(root: string, selector: string, targetDir: string, op
       bytes: totalBytes,
     };
   } finally {
-    // 5) 清理临时目录与租约（成功时 tmpDir 已被 rename 走，rm 为 no-op）
+    // 6) 清理临时目录（成功发布后 tmpDir 已被改名走，rm 为 no-op）、仲裁锁与租约
     try {
       rmSync(tmpDir, { recursive: true, force: true });
     } catch {
       /* 尽力清理 */
+    }
+    try {
+      claim?.release();
+    } catch {
+      /* 仲裁锁残留由后续 GC 的 PID 存活判定接管清理 */
     }
     try {
       withMetaLock(root, (meta) => {

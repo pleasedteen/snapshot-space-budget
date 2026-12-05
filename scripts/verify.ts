@@ -243,6 +243,24 @@ function blobFilePath(lib: string, hash: string): string {
   return join(lib, 'blobs', hash.slice(0, 2), hash);
 }
 
+/** 列出某目录下匹配恢复半成品命名的条目（临时目录 .*.restore-*-tmp / 仲裁锁 *.restore-claim）。 */
+function listRestoreArtifacts(dir: string): { tmps: string[]; claims: string[] } {
+  if (!existsSync(dir)) return { tmps: [], claims: [] };
+  const tmps: string[] = [];
+  const claims: string[] = [];
+  for (const name of readdirSync(dir)) {
+    if (name.includes('.restore-lease-') && name.endsWith('-tmp')) tmps.push(name);
+    if (name.endsWith('.restore-claim')) claims.push(name);
+  }
+  return { tmps, claims };
+}
+
+/** 统计目录下匹配恢复半成品命名的临时目录数（含子目录，归属不明场景用）。 */
+function countRestoreTmpArtifacts(dir: string): number {
+  if (!existsSync(dir)) return 0;
+  return readdirSync(dir).filter((n) => n.includes('.restore-lease-') && n.endsWith('-tmp')).length;
+}
+
 function countFiles(dir: string): number {
   if (!existsSync(dir)) return 0;
   return walkRelative(dir).length;
@@ -293,7 +311,7 @@ async function main(): Promise<number> {
   mkdirSync(WORK, { recursive: true });
 
   // =========================================================================
-  section('场景 1 / 7：自带夹具 · 保存 · 列表 · 跨路径/跨版本去重 · 字节级恢复');
+  section('场景 1 / 7（并发与崩溃恢复）：自带夹具 · 保存 · 列表 · 跨路径/跨版本去重 · 字节级恢复');
   // =========================================================================
   {
     const s = join(WORK, 's1');
@@ -365,7 +383,7 @@ async function main(): Promise<number> {
   }
 
   // =========================================================================
-  section('场景 2 / 7：历史容量最小淘汰 + 入库峰值 + GC 回收未回收载荷');
+  section('场景 2 / 7（并发与崩溃恢复）：历史容量最小淘汰 + 入库峰值 + GC 回收未回收载荷');
   // =========================================================================
   {
     const s = join(WORK, 's2');
@@ -471,7 +489,7 @@ async function main(): Promise<number> {
   }
 
   // =========================================================================
-  section('场景 3 / 7：多进程并发 —— 暂停的恢复固定已淘汰版本，保存/GC 并行');
+  section('场景 3 / 7（并发与崩溃恢复）：多进程并发 —— 暂停的恢复固定已淘汰版本，保存/GC 并行');
   // =========================================================================
   {
     const s = join(WORK, 's3');
@@ -564,7 +582,7 @@ async function main(): Promise<number> {
   }
 
   // =========================================================================
-  section('场景 4 / 7：损坏内容 —— 受影响文件报告 · 目标不发布 · 自愈 · 其他版本可恢复');
+  section('场景 4 / 7（并发与崩溃恢复）：损坏内容 —— 受影响文件报告 · 目标不发布 · 自愈 · 其他版本可恢复');
   // =========================================================================
   {
     const s = join(WORK, 's4');
@@ -633,7 +651,7 @@ async function main(): Promise<number> {
   }
 
   // =========================================================================
-  section('场景 5 / 7：强制终止（kill -9）后重开只见完整提交，残留可回收、锁可接管');
+  section('场景 5 / 7（并发与崩溃恢复）：保存强制终止（kill -9）后重开只见完整提交，残留可回收、锁可接管');
   // =========================================================================
   {
     // ---- 5a：提交前崩溃：新版本不可见，已提升的孤儿载荷与死租约由 GC 回收 ----
@@ -708,6 +726,313 @@ async function main(): Promise<number> {
     const restoreCrashTree = runCli(['restore', '--root', lib2, '2', join(s2, 'r-crash-tree')]);
     check('重新保存的树可完整恢复', restoreCrashTree.code === 0, restoreCrashTree.stderr);
     assertTreeEqual('恢复的崩溃树与源一致', WCrash, join(s2, 'r-crash-tree'));
+  }
+
+  // =========================================================================
+  section('场景 6 / 7：并发恢复发布 —— 即使来自不同库，争用同一路径最多一个成功，抢先目标原样保留');
+  // =========================================================================
+  {
+    const s = join(WORK, 's6');
+    const libA = join(s, 'libA');
+    const libB = join(s, 'libB');
+    const srcA = join(s, 'srcA');
+    const srcB = join(s, 'srcB');
+    const out = join(s, 'out');
+    const barrierA = join(s, 'holdA.barrier');
+    const barrierB = join(s, 'holdB.barrier');
+    makeTree(srcA, [['alpha/file-a.bin', 60, 61], ['shared.bin', 40, 62]]);
+    makeTree(srcB, [['beta/file-b.bin', 70, 63], ['shared.bin', 40, 62]]); // shared 同字节
+    rmSync(out, { recursive: true, force: true });
+    mkdirSync(out, { recursive: true });
+    rmSync(barrierA, { force: true });
+    rmSync(barrierB, { force: true });
+
+    runCli(['init', '--root', libA, '--history-capacity', '1GiB', '--ingest-peak', '1GiB']);
+    runCli(['init', '--root', libB, '--history-capacity', '1GiB', '--ingest-peak', '1GiB']);
+    runJson(['save', '--root', libA, srcA, '-m', '库A 内容']);
+    runJson(['save', '--root', libB, srcB, '-m', '库B 内容']);
+
+    const sharedTarget = join(out, 'contended-target');
+
+    // ---- 6a：两个独立进程（来自两个不同的库）同时恢复到同一路径，都停在发布前 ----
+    const childA = startCli([
+      'restore', '--root', libA, '1', sharedTarget,
+      '--hold-ms', '60000', '--hold-barrier', barrierA, '--json',
+    ]);
+    const childB = startCli([
+      'restore', '--root', libB, '1', sharedTarget,
+      '--hold-ms', '60000', '--hold-barrier', barrierB, '--json',
+    ]);
+
+    const bothLeased = await waitFor(() => {
+      const la = runJson(['leases', '--root', libA])?.leases ?? [];
+      const lb = runJson(['leases', '--root', libB])?.leases ?? [];
+      return la.some((l: any) => l.kind === 'restore') && lb.some((l: any) => l.kind === 'restore');
+    }, 10_000);
+    check('两个不同库的恢复进程均已建立租约并暂停（发布前）', bothLeased);
+    check('暂停期间目标目录尚不存在（未提前发布）', !existsSync(sharedTarget));
+
+    // 同时放行：两者抢同一仲裁锁与同一路径，必须恰好一个成功
+    writeFileSync(barrierA, 'go\n');
+    writeFileSync(barrierB, 'go\n');
+    const [exitA, exitB] = await Promise.all([waitChildClose(childA, 20_000), waitChildClose(childB, 20_000)]);
+    const outA = childA.output();
+    const outB = childB.output();
+    const codes = [exitA.code, exitB.code].sort((x, y) => (x ?? 0) - (y ?? 0));
+    check('两个恢复的退出码集合恰为 {0, 4}：一个成功、一个 TARGET_EXISTS',
+      codes[0] === 0 && codes[1] === 4, `codes=${JSON.stringify(codes)} A=${exitA.code} B=${exitB.code}`);
+
+    let jsonA: any = null;
+    let jsonB: any = null;
+    try { jsonA = parseJsonLoose(outA); } catch { /* 失败方输出错误 JSON */ }
+    try { jsonB = parseJsonLoose(outB); } catch { /* 同上 */ }
+    const winnerIsA = exitA.code === 0;
+    const winnerJson = winnerIsA ? jsonA : jsonB;
+    const loserOutput = winnerIsA ? outB : outA;
+    check('失败方错误码为 TARGET_EXISTS', loserOutput.includes('TARGET_EXISTS'), loserOutput.slice(-300));
+    check('胜方报告 ok=true 且目标为争用路径', winnerJson?.ok === true && winnerJson?.target === resolve(sharedTarget),
+      `winner=${JSON.stringify(winnerJson)?.slice(0, 200)}`);
+
+    // 胜方整树一次可见：目标存在且与胜方源树逐字节一致，没有任何嵌套/残留
+    check('目标目录已发布且只包含胜方整棵树（一次可见，无嵌套临时目录）',
+      existsSync(sharedTarget) && countRestoreTmpArtifacts(sharedTarget) === 0);
+    if (winnerIsA) assertTreeEqual('目标内容等于库 A 的源树', srcA, sharedTarget);
+    else assertTreeEqual('目标内容等于库 B 的源树', srcB, sharedTarget);
+
+    const afterRace = listRestoreArtifacts(out);
+    check('发布后同级目录无残留临时目录与仲裁锁', afterRace.tmps.length === 0 && afterRace.claims.length === 0,
+      JSON.stringify(afterRace));
+
+    // 两个库的租约都应已撤销（含失败方的 finally 清理）
+    const leasesA = runJson(['leases', '--root', libA])?.leases ?? [];
+    const leasesB = runJson(['leases', '--root', libB])?.leases ?? [];
+    check('两个库在恢复结束后均无残留租约', leasesA.length === 0 && leasesB.length === 0,
+      `A=${leasesA.length} B=${leasesB.length}`);
+
+    // ---- 6b：对已发布目标再次恢复（两个库各试一次）都被拒绝，目标原样保留 ----
+    const retryA = runCli(['restore', '--root', libA, '1', sharedTarget, '--json']);
+    const retryB = runCli(['restore', '--root', libB, '1', sharedTarget, '--json']);
+    check('对已发布目标的重复恢复均被拒绝（码 4 / TARGET_EXISTS）',
+      retryA.code === 4 && retryB.code === 4, `A=${retryA.code} B=${retryB.code}`);
+    if (winnerIsA) assertTreeEqual('被拒绝后目标内容仍是库 A 源树（未被改动）', srcA, sharedTarget);
+    else assertTreeEqual('被拒绝后目标内容仍是库 B 源树（未被改动）', srcB, sharedTarget);
+    check('被拒绝的恢复没有留下临时目录/仲裁锁',
+      listRestoreArtifacts(out).tmps.length === 0 && listRestoreArtifacts(out).claims.length === 0);
+
+    // ---- 6c：其他进程抢先创建的目标即使为空目录也原样保留，并返回 TARGET_EXISTS ----
+    const emptyTarget = join(out, 'preempted-empty');
+    mkdirSync(emptyTarget, { recursive: true }); // 非本工具进程“抢先”创建的空目录
+    const preEmpty = runCli(['restore', '--root', libA, '1', emptyTarget, '--json']);
+    check('目标被抢先创建为空目录时返回 TARGET_EXISTS（码 4）',
+      preEmpty.code === 4 && preEmpty.stdout.includes('TARGET_EXISTS'), `code=${preEmpty.code} ${preEmpty.stdout.slice(0, 200)}`);
+    check('空目标目录原样保留（仍为空，未被嵌套写入）',
+      existsSync(emptyTarget) && readdirSync(emptyTarget).length === 0,
+      `contents=${JSON.stringify(existsSync(emptyTarget) ? readdirSync(emptyTarget) : null)}`);
+    const emptyArt = listRestoreArtifacts(out);
+    check('空目标抢占后无残留临时目录/仲裁锁', emptyArt.tmps.length === 0 && emptyArt.claims.length === 0, JSON.stringify(emptyArt));
+
+    // ---- 6d：抢先创建的非空目标也原样保留 ----
+    const nonEmptyTarget = join(out, 'preempted-nonempty');
+    mkdirSync(nonEmptyTarget, { recursive: true });
+    writeFileSync(join(nonEmptyTarget, 'foreign.txt'), 'I was here first\n');
+    const preNonEmpty = runCli(['restore', '--root', libB, '1', nonEmptyTarget, '--json']);
+    check('非空抢先目标同样返回 TARGET_EXISTS（码 4）', preNonEmpty.code === 4, `code=${preNonEmpty.code}`);
+    check('非空目标的外部文件原样保留',
+      readFileSync(join(nonEmptyTarget, 'foreign.txt'), 'utf8') === 'I was here first\n' &&
+        !existsSync(join(nonEmptyTarget, 'beta')) && !existsSync(join(nonEmptyTarget, 'shared.bin')));
+    check('非空目标场景无残留临时目录/仲裁锁',
+      listRestoreArtifacts(out).tmps.length === 0 && listRestoreArtifacts(out).claims.length === 0);
+
+    // ---- 6e：争用结束后，新的无冲突路径恢复仍正常（证明失败方状态干净、可重试） ----
+    const freshTarget = join(out, 'fresh-after-race');
+    const retryOk = runCli(['restore', '--root', libB, '1', freshTarget]);
+    check('争用后对全新路径的恢复成功（码 0）', retryOk.code === 0, retryOk.stderr);
+    assertTreeEqual('新路径恢复内容等于库 B 源树', srcB, freshTarget);
+  }
+
+  // =========================================================================
+  section('场景 7 / 7：恢复被强杀后 GC 的归属清理 —— 清死半成品，保留活跃恢复/已发布目标/归属不明对象');
+  // =========================================================================
+  {
+    const s = join(WORK, 's7');
+    const lib = join(s, 'lib');
+    const src = join(s, 'src');
+    const out = join(s, 'out');
+    makeTree(src, [['scene/frame-1.bin', 50, 71], ['scene/frame-2.bin', 50, 72], ['root.txt', 30, 73]]);
+    mkdirSync(out, { recursive: true });
+    runCli(['init', '--root', lib, '--history-capacity', '1GiB', '--ingest-peak', '1GiB']);
+    runJson(['save', '--root', lib, src, '-m', '待恢复版本']);
+
+    // ---- 7a：发布前强杀：临时目录 + 仲裁锁 + 死租约残留，GC 按归属全部清理，目标不存在 ----
+    const crashBeforeTarget = join(out, 'crash-before');
+    const crashBefore = runCli([
+      'restore', '--root', lib, '1', crashBeforeTarget,
+      '--fault', 'crash-restore-before-publish',
+    ], 15_000);
+    check('发布前故障注入进程被 SIGKILL', crashBefore.signal === 'SIGKILL', `signal=${crashBefore.signal}`);
+    check('发布前崩溃：目标目录未被创建', !existsSync(crashBeforeTarget));
+    const artBefore = listRestoreArtifacts(out);
+    check('发布前崩溃留下恢复临时目录与仲裁锁',
+      artBefore.tmps.length === 1 && artBefore.claims.length === 1, JSON.stringify(artBefore));
+    const deadLease = runJson(['leases', '--root', lib]);
+    check('崩溃后死 restore 租约可观察且 pidAlive=false',
+      deadLease.leases.length === 1 && deadLease.leases[0].kind === 'restore' && deadLease.leases[0].pidAlive === false,
+      JSON.stringify(deadLease.leases));
+
+    // dry-run 必须只统计、不删除任何对象，也不修改元数据（死租约仍可被后续真实 GC 用于归属判定）
+    const metaBeforeDry = readFileSync(join(lib, 'library.json'), 'utf8');
+    const dryGc = runJson(['gc', '--root', lib, '--dry-run']);
+    const metaAfterDry = readFileSync(join(lib, 'library.json'), 'utf8');
+    check('gc --dry-run 只报告恢复半成品与死租约数量，不删除也不改元数据',
+      dryGc.dryRun === true && dryGc.removedRestoreTmp === 1 && dryGc.removedRestoreClaimLocks === 1 &&
+        dryGc.reapedDeadLeases === 1 && metaBeforeDry === metaAfterDry,
+      JSON.stringify(dryGc));
+    check('dry-run 后恢复半成品与死租约仍在（真实 GC 仍能识别归属）',
+      listRestoreArtifacts(out).tmps.length === 1 && listRestoreArtifacts(out).claims.length === 1 &&
+        (runJson(['leases', '--root', lib])?.leases ?? []).length === 1);
+
+    const gc7a = runJson(['gc', '--root', lib]);
+    check('GC 回收归属明确的死恢复半成品（1 临时目录 + 1 仲裁锁）并 reap 死租约',
+      gc7a.removedRestoreTmp === 1 && gc7a.removedRestoreClaimLocks === 1 && gc7a.reapedDeadLeases === 1,
+      JSON.stringify(gc7a));
+    const artAfter7a = listRestoreArtifacts(out);
+    check('GC 后无任何恢复半成品残留', artAfter7a.tmps.length === 0 && artAfter7a.claims.length === 0, JSON.stringify(artAfter7a));
+    check('GC 后租约列表为空', (runJson(['leases', '--root', lib])?.leases ?? []).length === 0);
+
+    // ---- 7b：发布后强杀：已发布目标必须保留；GC 只清失效仲裁锁与死租约 ----
+    const crashAfterTarget = join(out, 'crash-after');
+    const crashAfter = runCli([
+      'restore', '--root', lib, '1', crashAfterTarget,
+      '--fault', 'crash-restore-after-publish',
+    ], 15_000);
+    check('发布后故障注入进程被 SIGKILL', crashAfter.signal === 'SIGKILL', `signal=${crashAfter.signal}`);
+    check('发布后崩溃：目标目录已完整发布并原样保留', existsSync(crashAfterTarget));
+    assertTreeEqual('已发布目标在强杀后仍是完整正确的整树', src, crashAfterTarget);
+    const artAfterCrash = listRestoreArtifacts(out);
+    check('发布后崩溃只残留仲裁锁（临时目录已随发布改名走）',
+      artAfterCrash.claims.length === 1 && artAfterCrash.tmps.length === 0, JSON.stringify(artAfterCrash));
+
+    const gc7b = runJson(['gc', '--root', lib]);
+    check('GC 清理失效仲裁锁与死租约，但不触碰已发布目标',
+      gc7b.removedRestoreClaimLocks === 1 && gc7b.removedRestoreTmp === 0 && gc7b.reapedDeadLeases === 1,
+      JSON.stringify(gc7b));
+    check('GC 后已发布目标仍完整存在', existsSync(crashAfterTarget));
+    assertTreeEqual('GC 后已发布目标字节不变', src, crashAfterTarget);
+    check('GC 后仲裁锁已清除', listRestoreArtifacts(out).claims.length === 0);
+
+    // ---- 7c：归属不明的同名恢复对象：与归属明确的死半成品同处一个已知父目录，GC 保留前者、清后者 ----
+    // 先用一次发布前强杀，制造一个归属明确的死恢复（死租约 + 临时目录 + 仲裁锁）作为父目录锚点
+    const anchorTarget = join(out, 'anchor-dead');
+    const anchorCrash = runCli([
+      'restore', '--root', lib, '1', anchorTarget,
+      '--fault', 'crash-restore-before-publish',
+    ], 15_000);
+    check('锚点：发布前强杀进程被 SIGKILL', anchorCrash.signal === 'SIGKILL', `signal=${anchorCrash.signal}`);
+    const anchorArt = listRestoreArtifacts(out);
+    check('锚点死恢复留下 1 个归属明确的临时目录与仲裁锁',
+      anchorArt.tmps.length === 1 && anchorArt.claims.length === 1, JSON.stringify(anchorArt));
+
+    // 再手工放置一个命名相同但库中无任何租约记录的孤儿（模拟其他工具/外部残留）
+    const unknownTarget = join(out, 'unknown-case');
+    const fakeLeaseId = `lease-deadbeef${'00'.repeat(9)}`;
+    const unknownTmp = `${out}/.${basename(unknownTarget)}.restore-${fakeLeaseId}-tmp`;
+    mkdirSync(unknownTmp, { recursive: true });
+    mkdirSync(join(unknownTmp, 'scene'), { recursive: true });
+    writeFileSync(join(unknownTmp, 'root.txt'), 'orphan without any lease\n');
+    writeFileSync(join(unknownTmp, 'scene', 'frame-1.bin'), sizedBytes(71, 50));
+    check('归属不明孤儿与锚点半成品同处已知父目录，但库中无对应租约',
+      existsSync(unknownTmp) && (runJson(['leases', '--root', lib])?.leases ?? []).length === 1);
+
+    const gc7c = runJson(['gc', '--root', lib]);
+    check('GC 清掉归属明确的锚点半成品（1 临时目录 + 1 仲裁锁 + 1 死租约），同时保留归属不明孤儿',
+      gc7c.removedRestoreTmp === 1 && gc7c.removedRestoreClaimLocks === 1 &&
+        gc7c.reapedDeadLeases === 1 && gc7c.keptUnknownRestoreArtifacts === 1,
+      JSON.stringify(gc7c));
+    check('归属不明孤儿仍在磁盘且字节未被改动', existsSync(unknownTmp) &&
+      readFileSync(join(unknownTmp, 'root.txt'), 'utf8') === 'orphan without any lease\n');
+    const artAfter7c = listRestoreArtifacts(out);
+    check('GC 后只剩归属不明孤儿（锚点临时目录与全部仲裁锁已清）',
+      artAfter7c.tmps.length === 1 && artAfter7c.tmps[0].includes(fakeLeaseId) && artAfter7c.claims.length === 0,
+      JSON.stringify(artAfter7c));
+    check('GC 后库内无残留租约', (runJson(['leases', '--root', lib])?.leases ?? []).length === 0);
+
+    // ---- 7d：活跃（暂停中）恢复的半成品与租约，GC 一律保留，恢复放行后正常发布 ----
+    const liveTarget = join(out, 'live-restore');
+    const barrier = join(s, 'live.barrier');
+    rmSync(barrier, { force: true });
+    const live = startCli([
+      'restore', '--root', lib, '1', liveTarget,
+      '--hold-ms', '60000', '--hold-barrier', barrier, '--json',
+    ]);
+    const liveLeaseSeen = await waitFor(() => {
+      const ls = runJson(['leases', '--root', lib])?.leases ?? [];
+      return ls.some((l: any) => l.kind === 'restore' && l.pidAlive === true);
+    }, 10_000);
+    check('活跃恢复已建立存活租约并暂停', liveLeaseSeen);
+    const liveTmpBefore = listRestoreArtifacts(out);
+    check('活跃恢复的临时目录已在同级目录存在', liveTmpBefore.tmps.length >= 1);
+
+    const gcWhileLive = runJson(['gc', '--root', lib]);
+    check('GC 不回收活跃恢复：不 reap 其租约、不动其临时目录（removedRestoreTmp=0）',
+      gcWhileLive.reapedDeadLeases === 0 && gcWhileLive.removedRestoreTmp === 0, JSON.stringify(gcWhileLive));
+    const liveLeaseAfter = runJson(['leases', '--root', lib])?.leases ?? [];
+    check('活跃恢复租约在 GC 后仍存活', liveLeaseAfter.some((l: any) => l.kind === 'restore' && l.pidAlive === true));
+    check('活跃恢复临时目录在 GC 后仍存在', listRestoreArtifacts(out).tmps.length >= 1);
+
+    writeFileSync(barrier, 'release\n');
+    const liveExit = await waitChildClose(live, 20_000);
+    check('暂停恢复放行后正常退出（码 0）', liveExit.code === 0, `code=${liveExit.code} ${live.output().slice(-200)}`);
+    assertTreeEqual('活跃恢复最终发布完整整树', src, liveTarget);
+    check('活跃恢复发布后无残留临时目录/仲裁锁',
+      listRestoreArtifacts(out).tmps.filter((n) => !n.includes(fakeLeaseId)).length === 0 &&
+        listRestoreArtifacts(out).claims.length === 0);
+    // 归属不明对象自始至终未被任何一次 GC 删除
+    check('归属不明对象在活跃恢复 GC 与发布后依然保留', existsSync(unknownTmp));
+
+    // ---- 7e：暂停恢复期间发现损坏：报告受影响路径且不发布目标，GC 仍保留租约固定的载荷 ----
+    const corruptTarget = join(out, 'corrupt-while-held');
+    const corruptBarrier = join(s, 'corrupt.barrier');
+    rmSync(corruptBarrier, { force: true });
+    const held = startCli([
+      'restore', '--root', lib, '1', corruptTarget,
+      '--hold-ms', '60000', '--hold-barrier', corruptBarrier, '--json',
+    ]);
+    await waitFor(() => (runJson(['leases', '--root', lib])?.leases ?? []).some((l: any) => l.kind === 'restore'), 10_000);
+
+    // 暂停期间（固定版本后）翻转一份载荷，模拟位损坏
+    const frameHash = sha256File(join(src, 'scene', 'frame-1.bin'));
+    const frameBlob = blobFilePath(lib, frameHash);
+    const buf = readFileSync(frameBlob);
+    buf[0] = (buf[0] ?? 0) ^ 0xff;
+    writeFileSync(frameBlob, buf);
+
+    writeFileSync(corruptBarrier, 'go\n');
+    const heldResult = await waitChildClose(held, 20_000);
+    const heldOut = held.output();
+    let corruptJson: any = null;
+    try { corruptJson = parseJsonLoose(heldOut); } catch { /* 错误 JSON */ }
+    check('暂停后读到损坏：进程以码 3 / CORRUPT_CONTENT 失败',
+      heldResult.code === 3 && corruptJson?.code === 'CORRUPT_CONTENT',
+      `code=${heldResult.code} out=${heldOut.slice(-300)}`);
+    const corruptList = corruptJson?.details?.corrupt ?? [];
+    check('损坏报告包含受影响相对路径 scene/frame-1.bin',
+      corruptList.some((c: any) => c.path === 'scene/frame-1.bin'), JSON.stringify(corruptList));
+    check('损坏时目标目录未发布', !existsSync(corruptTarget));
+    check('损坏恢复的临时目录已清理、无残留仲裁锁',
+      listRestoreArtifacts(out).claims.length === 0);
+
+    // 恢复失败后其租约已在 finally 撤销；再修复载荷，证明其他/后续恢复不受影响
+    const healTree = join(s, 'heal-src');
+    mkdirSync(join(healTree, 'scene'), { recursive: true });
+    writeFileSync(join(healTree, 'scene', 'frame-1.bin'), sizedBytes(71, 50));
+    writeFileSync(join(healTree, 'scene', 'frame-2.bin'), sizedBytes(72, 50));
+    writeFileSync(join(healTree, 'root.txt'), sizedBytes(73, 30));
+    const heal = runJson(['save', '--root', lib, healTree, '-m', '用完好源字节修复']);
+    check('保存自愈损坏载荷后可重新恢复（repairedBlobs=1）', heal?.repairedBlobs === 1, JSON.stringify(heal));
+    const healedTarget = join(out, 'healed-restore');
+    const healRestore = runCli(['restore', '--root', lib, 'latest', healedTarget]);
+    check('修复后恢复成功（码 0）', healRestore.code === 0, healRestore.stderr);
+    assertTreeEqual('修复后恢复整树与源一致', src, healedTarget);
   }
 
   // =========================================================================

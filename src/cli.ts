@@ -183,6 +183,8 @@ function printGcHuman(r: GcReport): void {
       `  清理失效租约: ${r.reapedDeadLeases} 个`,
       `  回收载荷: ${r.removedBlobs} 个文件 / ${formatBytes(r.removedBlobBytes)}`,
       `  回收暂存: ${r.removedStagingItems} 项 / ${formatBytes(r.removedStagingBytes)}`,
+      `  回收崩溃恢复半成品: 临时目录 ${r.removedRestoreTmp} 个 / ${formatBytes(r.removedRestoreTmpBytes)}，失效仲裁锁 ${r.removedRestoreClaimLocks} 个`,
+      ...(r.keptUnknownRestoreArtifacts ? [`  归属不明的同名恢复对象保守保留: ${r.keptUnknownRestoreArtifacts} 个`] : []),
       `  保留根载荷（可见版本 + 活跃租约）: ${r.keptRootedBlobs} 个文件`,
       '',
     ].join('\n'),
@@ -210,8 +212,10 @@ const HELP = `
       把源目录中的普通文件按相对路径保存为一个新版本；相同内容跨路径/跨版本共享一份载荷
   list | ls [--json]
       列出当前可见的已提交版本（已被历史容量淘汰的版本不在其中）
-  restore <版本> <新目标目录> [--hold-ms <毫秒>] [--hold-barrier <文件>] [--json]
+  restore <版本> <新目标目录> [--hold-ms <毫秒>] [--hold-barrier <文件>]
+           [--fault <crash-restore-before-publish|crash-restore-after-publish>] [--json]
       按原相对路径与字节把指定版本恢复到新目录；版本可用 latest、序号(如 1 或 v1)或 ID 前缀
+      同一路径的并发恢复（即使来自不同库）最多一个成功；目标被抢先创建（即使为空）也保留并报 TARGET_EXISTS
   gc [--dry-run] [--json]
       回收不再被可见版本或进行中保存/恢复租约使用的载荷与残留暂存
   leases [--json]
@@ -264,7 +268,7 @@ function cmdSave(args: ParsedArgs, asJson: boolean): number {
   if (!source) throw new SnapshotError('BAD_ARGS', 'save 需要源目录参数: save <源目录>');
   const fault = (flagString(args.flags, 'fault') ?? 'none') as FaultMode;
   if (!['none', 'crash-mid-stage', 'crash-before-commit'].includes(fault)) {
-    throw new SnapshotError('BAD_ARGS', `非法 --fault 值: ${fault}`);
+    throw new SnapshotError('BAD_ARGS', `save 的非法 --fault 值: ${fault}`);
   }
   const report = runSave(root, resolve(source), {
     message: flagString(args.flags, 'message'),
@@ -330,9 +334,15 @@ function cmdRestore(args: ParsedArgs, asJson: boolean): number {
   if (holdMs !== undefined && (!Number.isFinite(holdMs) || holdMs < 0)) {
     throw new SnapshotError('BAD_ARGS', `--hold-ms 必须是非负毫秒数: ${holdMsRaw}`);
   }
+  const restoreFaults = ['none', 'crash-restore-before-publish', 'crash-restore-after-publish'];
+  const fault = flagString(args.flags, 'fault') ?? 'none';
+  if (!restoreFaults.includes(fault)) {
+    throw new SnapshotError('BAD_ARGS', `restore 的非法 --fault 值: ${fault}（允许: ${restoreFaults.join(', ')}）`);
+  }
   const report = runRestore(root, selector, target, {
     holdMs,
     holdBarrier: flagString(args.flags, 'hold-barrier'),
+    fault: fault as 'none' | 'crash-restore-before-publish' | 'crash-restore-after-publish',
   });
   if (asJson) emitJson(report);
   else {

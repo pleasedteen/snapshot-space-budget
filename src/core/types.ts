@@ -64,6 +64,10 @@ export interface Lease {
   saveId?: string;
   /** restore 租约固定的完整版本清单 */
   restore?: RestorePin;
+  /** restore 租约：计划发布的目标目录绝对路径（库外，用于崩溃半成品归属判定） */
+  target?: string;
+  /** restore 租约：目标同级的恢复临时目录绝对路径（GC 据此识别可回收半成品） */
+  tmpDir?: string;
 }
 
 /** 库容量配置（字节）。 */
@@ -90,7 +94,12 @@ export interface LibraryMeta {
   lastGc?: GcReport;
 }
 
-export type FaultMode = 'none' | 'crash-mid-stage' | 'crash-before-commit';
+export type FaultMode =
+  | 'none'
+  | 'crash-mid-stage'
+  | 'crash-before-commit'
+  | 'crash-restore-before-publish'
+  | 'crash-restore-after-publish';
 
 export interface SaveOptions {
   message?: string;
@@ -148,6 +157,14 @@ export interface GcReport {
   removedStagingBytes: number;
   /** 回收时被根（可见版本 + 活跃租约）保留的载荷文件数 */
   keptRootedBlobs: number;
+  /** 清理的崩溃恢复半成品：恢复临时目录数（仅归属到死 restore 租约） */
+  removedRestoreTmp: number;
+  /** 被清理的恢复临时目录字节数 */
+  removedRestoreTmpBytes: number;
+  /** 清理的失效目标仲裁锁（claim lock，持有者进程已死）个数 */
+  removedRestoreClaimLocks: number;
+  /** 归属不明而保守保留的同名恢复半成品数量（无对应租约记录） */
+  keptUnknownRestoreArtifacts: number;
 }
 
 export interface CheckReport {
