@@ -1,7 +1,7 @@
 import { readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { resolvePaths, blobPath } from './library.js';
-import { walkRegularFiles } from './fs-util.js';
+import { PARTIAL_PREFIX, isPidAlive, walkRegularFiles } from './fs-util.js';
 import type { FileEntry, LibraryMeta, VersionRecord } from './types.js';
 
 /** 所有可见版本引用的哈希 -> 原始字节数（去重后的历史内容集）。 */
@@ -56,9 +56,19 @@ export interface ContentScan {
   contentTotal: number;
 }
 
+export interface ScanOptions {
+  /**
+   * 忽略这些 saveId 名下仍在写入的 `.partial-` 暂存文件。其完整大小由活跃保存租约的
+   * 预留字节代表，避免“已写入部分 + 全文件预留”重复计数。
+   * 崩溃残留（其租约已失效）不属于该集合，因此仍按磁盘字节计入入库峰值，直到 GC 清理。
+   */
+  livePartialSaveIds?: Set<string>;
+}
+
 /** 扫描库内容区（blobs 与 staging），得到物理字节账。 */
-export function scanContent(root: string): ContentScan {
+export function scanContent(root: string, options: ScanOptions = {}): ContentScan {
   const p = resolvePaths(root);
+  const livePartial = options.livePartialSaveIds;
   const blobs: BlobDiskInfo[] = [];
   let blobBytes = 0;
 
@@ -83,14 +93,40 @@ export function scanContent(root: string): ContentScan {
     for (const f of walkRegularFiles(p.stagingDir)) {
       const size = statSync(f).size;
       const rel = f.slice(p.stagingDir.length + 1);
+      const name = rel.includes('/') ? rel.slice(rel.lastIndexOf('/') + 1) : rel;
       const firstSep = rel.indexOf('/');
       const saveId = firstSep > 0 ? rel.slice(0, firstSep) : undefined;
       staging.push({ path: f, size, saveId });
+      if (livePartial && saveId !== undefined && livePartial.has(saveId) && name.startsWith(PARTIAL_PREFIX)) {
+        continue;
+      }
       stagingBytes += size;
     }
   }
 
   return { blobs, blobBytes, staging, stagingBytes, contentTotal: blobBytes + stagingBytes };
+}
+
+/**
+ * 入库峰值的“已用字节”口径：
+ *   正式载荷 + 已完成的暂存副本 + 崩溃残留暂存 + 所有活跃保存租约的未落盘预留字节。
+ *
+ * 每个文件写入前先原子预扣完整大小（reservedBytes），写完后在元数据锁内
+ * 把 `.partial-` 改名为正式暂存名并归还预留。因此同一份字节在任一时刻
+ * 只会被“扫描”或“预留”计数一次；多个并发保存共用同一个 ingestPeak。
+ */
+export function peakUsedBytes(root: string, meta: LibraryMeta): number {
+  const liveSaveIds = new Set<string>();
+  let reserved = 0;
+  for (const lease of meta.leases) {
+    // 死租约（崩溃残留）的预留不再具有承诺意义：它对应的字节若仍以 `.partial-`
+    // 或暂存形式留在盘上，会按磁盘字节计入；不存在的部分不重复占用额度。
+    if (lease.kind !== 'save' || !isPidAlive(lease.pid)) continue;
+    if (lease.saveId) liveSaveIds.add(lease.saveId);
+    reserved += Math.max(0, lease.reservedBytes ?? 0);
+  }
+  const scan = scanContent(root, { livePartialSaveIds: liveSaveIds });
+  return scan.contentTotal + reserved;
 }
 
 function existsDir(path: string): boolean {
@@ -165,6 +201,8 @@ export interface Accounting {
   contentTotal: number;
   ingestPeak: number;
   peakRemaining: number;
+  /** 活跃保存租约为“尚未落盘”字节持有的预留（与磁盘内容合计构成峰值占用） */
+  reservedBytes: number;
   /** 被可见版本引用的磁盘载荷字节（按磁盘实际大小） */
   liveBlobBytes: number;
   /** 仅被活跃租约（如进行中的恢复）固定的载荷字节 */
@@ -195,6 +233,12 @@ export function accounting(root: string, meta: LibraryMeta): Accounting {
   }
 
   const historyUsed = historyDedupBytes(meta);
+  let reservedBytes = 0;
+  for (const lease of meta.leases) {
+    if (lease.kind === 'save' && isPidAlive(lease.pid)) {
+      reservedBytes += Math.max(0, lease.reservedBytes ?? 0);
+    }
+  }
   return {
     historyUsed,
     historyCapacity: meta.config.historyCapacity,
@@ -205,7 +249,8 @@ export function accounting(root: string, meta: LibraryMeta): Accounting {
     stagingFileCount: scan.staging.length,
     contentTotal: scan.contentTotal,
     ingestPeak: meta.config.ingestPeak,
-    peakRemaining: Math.max(0, meta.config.ingestPeak - scan.contentTotal),
+    peakRemaining: Math.max(0, meta.config.ingestPeak - scan.contentTotal - reservedBytes),
+    reservedBytes,
     liveBlobBytes,
     leasePinnedBytes,
     garbageBytes,

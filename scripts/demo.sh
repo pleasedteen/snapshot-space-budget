@@ -13,6 +13,8 @@ cd "$(dirname "$0")/.."
 ROOT_DIR="$PWD"
 MAIN_LIB="$ROOT_DIR/demo-library"
 CAP_LIB="$ROOT_DIR/demo-capacity"
+PAUSE_LIB="$ROOT_DIR/demo-pause"
+PAUSE_DIR="$ROOT_DIR/demo-pause-src"
 OUT_DIR="$ROOT_DIR/demo-output"
 CLI=(node --import tsx src/cli.ts)
 
@@ -27,7 +29,38 @@ say() { printf '\n%s━━━━━━━━━━━━━━━━━━━━
 ok()  { printf '%s✔ %s%s\n' "$C_GREEN" "$*" "$C_RESET"; }
 note(){ printf '%sℹ %s%s\n' "$C_YELLOW" "$*" "$C_RESET"; }
 
-rm -rf "$MAIN_LIB" "$CAP_LIB" "$OUT_DIR"
+rm -rf "$MAIN_LIB" "$CAP_LIB" "$OUT_DIR" "$PAUSE_LIB" "$PAUSE_DIR"
+
+# ---------------------------------------------------------------------------
+say '第零幕 · 并发与暂停：一个保存暂停时，另一个保存仍可在同一峰值额度内提交'
+# ---------------------------------------------------------------------------
+note '峰值 4000B；A 树写到第 1 个文件后暂停（不持锁），B 树在此期间读取源、写入并提交'
+mkdir -p "$PAUSE_DIR/a" "$PAUSE_DIR/b"
+# A：3 个 400B 文件；B：1 个 400B 文件（内容不同）
+: > "$PAUSE_DIR/a/a1.bin"
+for i in 0 1 2; do head -c 400 /dev/urandom > "$PAUSE_DIR/a/f$i.bin"; done
+head -c 400 /dev/urandom > "$PAUSE_DIR/b/b.bin"
+BARRIER="$PAUSE_DIR/release"
+rm -f "$BARRIER"
+
+"${CLI[@]}" init --root "$PAUSE_LIB" --history-capacity 1MiB --ingest-peak 4000
+"${CLI[@]}" save --root "$PAUSE_LIB" "$PAUSE_DIR/a" -m '暂停的 A' \
+  --pause-after-bytes 400 --pause-barrier "$BARRIER" --pause-ms 20000 --json > "$PAUSE_DIR/a.out" &
+A_PID=$!
+# 等到 A 落盘 ≥400B 暂存
+for _ in $(seq 1 60); do
+  staged=$(du -sb "$PAUSE_LIB/staging" 2>/dev/null | cut -f1 || echo 0)
+  [[ "${staged:-0}" -ge 400 ]] && break
+  sleep 0.1
+done
+note 'A 已暂停；此时另一进程保存 B（它会与 A 共用同一个 ingestPeak）'
+"${CLI[@]}" save --root "$PAUSE_LIB" "$PAUSE_DIR/b" -m '暂停期间提交的 B' --json > "$PAUSE_DIR/b.out"
+ok "B 在 A 恢复之前已提交：$(grep -o '"seq": *[0-9]*' "$PAUSE_DIR/b.out" | head -1)"
+note '放行 A，让它继续写完剩余文件并提交'
+: > "$BARRIER"
+wait "$A_PID"
+ok "A 放行后提交：$(grep -o '"seq": *[0-9]*' "$PAUSE_DIR/a.out" | head -1)"
+"${CLI[@]}" list --root "$PAUSE_LIB"
 
 # ---------------------------------------------------------------------------
 say '第一幕 · 常规归档：自带夹具的保存 / 去重 / 列表 / 恢复 / 校验 / 回收'
@@ -112,9 +145,10 @@ diff -r fixtures/studio-v3 "$OUT_DIR/cap-restore-v3" >/dev/null && ok '#3 恢复
 printf '\n%s演示完成。%s\n' "$C_GREEN" "$C_RESET"
 cat <<EOF
   主库（完整四版本）: $MAIN_LIB
+  并发/暂停库:        $PAUSE_LIB
   容量治理库:         $CAP_LIB
   恢复输出:           $OUT_DIR
-  自动化断言验证:     npm run verify   （104 项断言，本机约 18 秒，要求 < 80 秒）
+  自动化断言验证:     npm run verify   （137 项断言，本机约 28 秒，要求 < 80 秒）
   重新生成夹具:       npm run fixtures
   命令帮助:           node --import tsx src/cli.ts help
 EOF

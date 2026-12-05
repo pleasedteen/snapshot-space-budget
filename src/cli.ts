@@ -34,7 +34,7 @@ interface ParsedArgs {
 
 const VALUE_FLAGS = new Set([
   'root', 'r', 'message', 'm', 'history-capacity', 'ingest-peak',
-  'hold-ms', 'hold-barrier', 'fault',
+  'hold-ms', 'hold-barrier', 'fault', 'pause-after-bytes', 'pause-barrier', 'pause-ms',
 ]);
 const BOOL_FLAGS = new Set(['json', 'dry-run', 'help', 'h', 'force']);
 const FLAG_ALIAS: Record<string, string> = { r: 'root', m: 'message', h: 'help' };
@@ -208,6 +208,8 @@ const HELP = `
       初始化快照库。容量示例: 500000、20KB、5MiB（K/M/G 按 1024 进制）
   save <源目录> [-m <说明>] [--fault <crash-mid-stage|crash-before-commit>] [--json]
       把源目录中的普通文件按相对路径保存为一个新版本；相同内容跨路径/跨版本共享一份载荷
+      可选暂存暂停：--pause-after-bytes <字节> [--pause-barrier <文件>] [--pause-ms <毫秒>]
+      多个 save 可同时进行，共用同一个 ingestPeak 额度
   list | ls [--json]
       列出当前可见的已提交版本（已被历史容量淘汰的版本不在其中）
   restore <版本> <新目标目录> [--hold-ms <毫秒>] [--hold-barrier <文件>] [--json]
@@ -227,8 +229,9 @@ const HELP = `
 
 容量语义:
   历史容量 = 所有可见版本去重内容字节；超限时从最旧版本起淘汰最少的版本。
-  入库峰值 = 保存全程库内容区（正式载荷 + 落盘暂存 + 已淘汰未回收载荷）的物理字节上限，
-            每份副本按原始字节计；源目录、恢复输出、元数据不计。
+  入库峰值 = 保存全程库内容区（正式载荷 + 落盘暂存 + 未落盘预留 + 已淘汰未回收载荷）
+            的物理字节上限，每份副本按原始字节计；并发保存共用同一额度。
+            源目录、恢复输出、元数据不计。
 `;
 
 function cmdInit(args: ParsedArgs): number {
@@ -266,9 +269,28 @@ function cmdSave(args: ParsedArgs, asJson: boolean): number {
   if (!['none', 'crash-mid-stage', 'crash-before-commit'].includes(fault)) {
     throw new SnapshotError('BAD_ARGS', `非法 --fault 值: ${fault}`);
   }
+  const pauseAfterRaw = flagString(args.flags, 'pause-after-bytes');
+  let pauseAfterBytes: number | undefined;
+  if (pauseAfterRaw !== undefined) {
+    pauseAfterBytes = Number(pauseAfterRaw);
+    if (!Number.isFinite(pauseAfterBytes) || pauseAfterBytes < 0) {
+      throw new SnapshotError('BAD_ARGS', `--pause-after-bytes 必须是非负整数字节: ${pauseAfterRaw}`);
+    }
+  }
+  const pauseMsRaw = flagString(args.flags, 'pause-ms');
+  let pauseMs: number | undefined;
+  if (pauseMsRaw !== undefined) {
+    pauseMs = Number(pauseMsRaw);
+    if (!Number.isFinite(pauseMs) || pauseMs < 0) {
+      throw new SnapshotError('BAD_ARGS', `--pause-ms 必须是非负毫秒数: ${pauseMsRaw}`);
+    }
+  }
   const report = runSave(root, resolve(source), {
     message: flagString(args.flags, 'message'),
     fault,
+    pauseAfterBytes,
+    pauseBarrier: flagString(args.flags, 'pause-barrier'),
+    pauseMs,
   });
   if (asJson) emitJson(report);
   else printSaveHuman(report);
@@ -370,6 +392,7 @@ function cmdLeases(args: ParsedArgs, asJson: boolean): number {
     const state = l.pidAlive ? '运行中' : '进程已死（下次 gc/打开时回收）';
     process.stdout.write(
       `  - ${l.id} [${l.kind}] pid=${l.pid} ${state} 载荷 ${l.blobCount} 份` +
+        (l.reservedBytes !== undefined ? ` 预留 ${formatBytes(l.reservedBytes)}` : '') +
         (l.versionSeq !== undefined ? ` 固定版本 #${l.versionSeq} ${l.versionMessage ?? ''}` : '') +
         (l.saveId ? ` 暂存 ${l.saveId}` : '') +
         `\n    创建于 ${l.createdAt}\n`,
@@ -395,7 +418,8 @@ function cmdStats(args: ParsedArgs, asJson: boolean): number {
     `    ├ 正式载荷 ${a.blobFileCount} 份 / ${formatBytes(a.blobBytesOnDisk)}` +
       `（可见版本引用 ${formatBytes(a.liveBlobBytes)}；租约固定 ${formatBytes(a.leasePinnedBytes)}；可回收垃圾 ${formatBytes(a.garbageBytes)} / ${a.garbageBlobCount} 份）\n`,
   );
-  process.stdout.write(`    └ 落盘暂存 ${a.stagingFileCount} 个 / ${formatBytes(a.stagingBytes)}（计入入库峰值）\n`);
+  process.stdout.write(`    ├ 落盘暂存 ${a.stagingFileCount} 个 / ${formatBytes(a.stagingBytes)}（计入入库峰值）\n`);
+  process.stdout.write(`    └ 未落盘预留 ${formatBytes(a.reservedBytes)}（进行中保存，计入入库峰值）\n`);
   if (meta.lastGcAt) process.stdout.write(`  上次 GC: ${meta.lastGcAt.replace('T', ' ').slice(0, 19)}\n`);
   return 0;
 }

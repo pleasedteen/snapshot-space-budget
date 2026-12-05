@@ -6,6 +6,8 @@ npm-debug.log*
 demo-library/
 demo-capacity/
 demo-output/
+demo-pause/
+demo-pause-src/
 verify-work/
 
 # 系统/编辑器

@@ -21,6 +21,7 @@ export function describeLeases(meta: LibraryMeta): Array<{
   createdAt: string;
   blobCount: number;
   saveId?: string;
+  reservedBytes?: number;
   versionSeq?: number;
   versionMessage?: string;
 }> {
@@ -32,6 +33,7 @@ export function describeLeases(meta: LibraryMeta): Array<{
     createdAt: l.createdAt,
     blobCount: new Set([...l.blobs, ...(l.restore?.files.map((f) => f.hash) ?? [])]).size,
     saveId: l.saveId,
+    reservedBytes: l.reservedBytes,
     versionSeq: l.restore?.seq,
     versionMessage: l.restore?.message,
   }));

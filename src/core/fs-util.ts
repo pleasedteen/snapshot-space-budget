@@ -29,8 +29,15 @@ export function hashFile(filePath: string): { hash: string; size: number } {
   return { hash: hash.digest('hex'), size };
 }
 
+/** 正在写入的暂存副本文件名前缀；它们不被内容区峰值扫描计入，由租约预留代表。 */
+export const PARTIAL_PREFIX = '.partial-';
+
 /** 边复制边计算哈希：源文件 -> 目标文件，返回原始字节哈希与长度。 */
-export function copyAndHash(src: string, dst: string): { hash: string; size: number } {
+export function copyAndHash(
+  src: string,
+  dst: string,
+  onProgress?: (written: number) => void,
+): { hash: string; size: number } {
   mkdirSync(dirname(dst), { recursive: true });
   const inFd = openSync(src, 'r');
   const outFd = openSync(dst, 'w');
@@ -44,6 +51,7 @@ export function copyAndHash(src: string, dst: string): { hash: string; size: num
       writeSync(outFd, buf, 0, n);
       hash.update(buf.subarray(0, n));
       size += n;
+      if (onProgress) onProgress(size);
     }
   } finally {
     closeSync(inFd);

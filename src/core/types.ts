@@ -62,6 +62,12 @@ export interface Lease {
   blobs: string[];
   /** save 租约对应的暂存目录名（staging/<saveId>） */
   saveId?: string;
+  /**
+   * 该保存已预扣、但尚未落盘的暂存字节（入库峰值预留）。
+   * 预留与磁盘实际内容合计后必须始终 ≤ ingestPeak；文件写完即归还预留，
+   * 其物理字节从此刻起由内容区扫描计入。
+   */
+  reservedBytes?: number;
   /** restore 租约固定的完整版本清单 */
   restore?: RestorePin;
 }
@@ -95,6 +101,12 @@ export type FaultMode = 'none' | 'crash-mid-stage' | 'crash-before-commit';
 export interface SaveOptions {
   message?: string;
   fault?: FaultMode;
+  /** 暂存写入达到该字节数后暂停（用于演示/验证“保存暂停”） */
+  pauseAfterBytes?: number;
+  /** 暂停时若提供该屏障文件，轮询其出现即提前恢复 */
+  pauseBarrier?: string;
+  /** 未提供屏障时暂停的最长毫秒数 */
+  pauseMs?: number;
 }
 
 export interface SaveReport {

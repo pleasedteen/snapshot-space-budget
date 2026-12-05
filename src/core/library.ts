@@ -22,7 +22,6 @@ export interface LibraryPaths {
   metaFile: string;
   locksDir: string;
   metaLock: string;
-  saveLock: string;
   blobsDir: string;
   stagingDir: string;
 }
@@ -37,7 +36,6 @@ export function resolvePaths(root: string): LibraryPaths {
     metaFile: join(root, 'library.json'),
     locksDir: join(root, 'locks'),
     metaLock: join(root, 'locks', 'meta.lock'),
-    saveLock: join(root, 'locks', 'save.lock'),
     blobsDir: join(root, 'blobs'),
     stagingDir: join(root, 'staging'),
   };
