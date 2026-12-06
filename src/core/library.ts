@@ -24,12 +24,17 @@ export interface LibraryPaths {
   metaLock: string;
   saveLock: string;
   blobsDir: string;
+  packsDir: string;
   stagingDir: string;
+  gcDir: string;
+  journalFile: string;
 }
 
 export const META_FORMAT = 1;
 const DEFAULT_HISTORY_CAPACITY = 100 * 1024 * 1024; // 100 MiB
 const DEFAULT_INGEST_PEAK = 200 * 1024 * 1024; // 200 MiB
+/** pack 布局下单个卷数据区的默认目标大小：1 MiB。 */
+export const DEFAULT_PACK_TARGET_BYTES = 1024 * 1024;
 
 export function resolvePaths(root: string): LibraryPaths {
   return {
@@ -39,7 +44,10 @@ export function resolvePaths(root: string): LibraryPaths {
     metaLock: join(root, 'locks', 'meta.lock'),
     saveLock: join(root, 'locks', 'save.lock'),
     blobsDir: join(root, 'blobs'),
+    packsDir: join(root, 'blobs', 'packs'),
     stagingDir: join(root, 'staging'),
+    gcDir: join(root, 'gc'),
+    journalFile: join(root, 'gc', 'compaction-journal.json'),
   };
 }
 
@@ -54,7 +62,15 @@ export function isLibraryInitialized(root: string): boolean {
 }
 
 /** 初始化（或幂等打开）一个库。已存在则校验并返回元数据。 */
-export function initLibrary(root: string, config?: { historyCapacity?: number; ingestPeak?: number }): LibraryMeta {
+export function initLibrary(
+  root: string,
+  config?: {
+    historyCapacity?: number;
+    ingestPeak?: number;
+    storage?: 'flat' | 'pack';
+    packTargetBytes?: number;
+  },
+): LibraryMeta {
   const p = resolvePaths(root);
   mkdirSync(p.root, { recursive: true });
   mkdirSync(p.locksDir, { recursive: true });
@@ -65,22 +81,29 @@ export function initLibrary(root: string, config?: { historyCapacity?: number; i
     const meta = loadMeta(root);
     if (config?.historyCapacity !== undefined) meta.config.historyCapacity = config.historyCapacity;
     if (config?.ingestPeak !== undefined) meta.config.ingestPeak = config.ingestPeak;
+    if (config?.storage !== undefined) meta.config.storage = config.storage;
+    if (config?.packTargetBytes !== undefined) meta.config.packTargetBytes = config.packTargetBytes;
+    if (meta.config.storage === 'pack') mkdirSync(p.packsDir, { recursive: true });
     if (config !== undefined) writeMetaAtomic(root, meta);
     return meta;
   }
 
+  const storage = config?.storage ?? 'flat';
   const meta: LibraryMeta = {
     format: META_FORMAT,
     createdAt: new Date().toISOString(),
     config: {
       historyCapacity: config?.historyCapacity ?? DEFAULT_HISTORY_CAPACITY,
       ingestPeak: config?.ingestPeak ?? DEFAULT_INGEST_PEAK,
+      storage,
+      packTargetBytes: config?.packTargetBytes ?? DEFAULT_PACK_TARGET_BYTES,
     },
     nextSeq: 1,
     versions: [],
     evictions: [],
     leases: [],
   };
+  if (storage === 'pack') mkdirSync(p.packsDir, { recursive: true });
   writeMetaAtomic(root, meta);
   return meta;
 }
@@ -104,6 +127,12 @@ export function loadMeta(root: string): LibraryMeta {
     const meta = JSON.parse(raw) as LibraryMeta;
     if (meta.format !== META_FORMAT || !Array.isArray(meta.versions) || !meta.config) {
       throw new Error('元数据结构不被支持');
+    }
+    // 旧版（format=1）库没有物理布局字段：缺省即传统扁平哈希文件布局，
+    // 保证“旧库可直接按原版本编号恢复”。
+    if (meta.config.storage !== 'pack') meta.config.storage = 'flat';
+    if (!Number.isInteger(meta.config.packTargetBytes) || meta.config.packTargetBytes <= 0) {
+      meta.config.packTargetBytes = DEFAULT_PACK_TARGET_BYTES;
     }
     return meta;
   } catch (err) {

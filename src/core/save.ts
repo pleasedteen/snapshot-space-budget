@@ -16,6 +16,12 @@ import {
 } from './fs-util.js';
 import { planEviction, scanContent } from './capacity.js';
 import { verifyBlob } from './integrity.js';
+import {
+  buildLocationIndex,
+  createLocationVerifier,
+  nextPackSeq,
+  writePackFromStageFiles,
+} from './pack-store.js';
 import { SnapshotError } from './types.js';
 import type {
   FileEntry,
@@ -85,7 +91,7 @@ export function runSave(root: string, sourceDir: string, options: { message?: st
     const absFiles = walkRegularFiles(sourceAbs);
     const logicalBytes = absFiles.reduce((sum, f) => sum + statSync(f).size, 0);
 
-    // 3) 逐文件：峰值预检 -> 落暂存（边复制边哈希）-> 登记租约哈希
+    // 3) 逐文件：峰值预检 -> 落暂存（边复制边哈希）
     for (let i = 0; i < absFiles.length; i++) {
       const abs = absFiles[i];
       const rel = toPosixRelative(sourceAbs, abs);
@@ -115,9 +121,6 @@ export function runSave(root: string, sourceDir: string, options: { message?: st
       const entry: FileEntry = { path: rel, hash, size };
       staged.push({ entry, stagePath });
 
-      // 在提升载荷之前把哈希加入租约，保证并发 GC 不会删掉它
-      addLeaseBlob(root, leaseId, hash);
-
       // 故障注入：模拟暂存中途被 kill -9（留下暂存文件与死锁/死租约）
       if (options.fault === 'crash-mid-stage' && i === 0) {
         process.kill(process.pid, 'SIGKILL');
@@ -125,6 +128,10 @@ export function runSave(root: string, sourceDir: string, options: { message?: st
         throw new Error('fault injection did not terminate');
       }
     }
+
+    // 暂存完成、提升正式载荷之前，把本次全部哈希一次性登记进保存租约，
+    // 保证并发 GC 不会删掉即将提升/已提升的载荷（暂存目录本身由 saveId 租约保护）。
+    addLeaseBlobs(root, leaseId, staged.map((s) => s.entry.hash));
 
     // 4) 历史容量规划（此时尚未提升任何新载荷，失败只需清理暂存）
     const planningMeta = loadMeta(root);
@@ -138,26 +145,35 @@ export function runSave(root: string, sourceDir: string, options: { message?: st
       );
     }
 
-    // 5) 提升暂存为内容寻址载荷；复用前强制完整性校验
-    for (const item of staged) {
-      const dest = join(p.blobsDir, item.entry.hash.slice(0, 2), item.entry.hash);
-      const destDir = join(p.blobsDir, item.entry.hash.slice(0, 2));
-      if (existsSync(dest)) {
-        const integrity = verifyBlob(root, item.entry.hash, item.entry.size);
-        if (integrity.ok) {
-          // 内容完好：复用共享载荷，删除本份暂存副本
-          unlinkSync(item.stagePath);
-          reusedBlobs++;
-          continue;
+    // 5) 提升暂存为正式载荷；复用前强制完整性校验（flat / pack 两套物理布局同一规则）
+    let packsCreated = 0;
+    if (cfg.storage === 'pack') {
+      const promoted = promotePackItems(root, staged, cfg.packTargetBytes);
+      reusedBlobs += promoted.reused;
+      newBlobs += promoted.new;
+      repairedBlobs += promoted.repaired;
+      packsCreated = promoted.packsCreated;
+    } else {
+      for (const item of staged) {
+        const dest = join(p.blobsDir, item.entry.hash.slice(0, 2), item.entry.hash);
+        const destDir = join(p.blobsDir, item.entry.hash.slice(0, 2));
+        if (existsSync(dest)) {
+          const integrity = verifyBlob(root, item.entry.hash, item.entry.size);
+          if (integrity.ok) {
+            // 内容完好：复用共享载荷，删除本份暂存副本
+            unlinkSync(item.stagePath);
+            reusedBlobs++;
+            continue;
+          }
+          // 已有载荷损坏：不允许复用，用刚从源目录得到的完好字节替换修复
+          unlinkSync(dest);
+          repairedBlobs++;
+        } else {
+          newBlobs++;
         }
-        // 已有载荷损坏：不允许复用，用刚从源目录得到的完好字节替换修复
-        unlinkSync(dest);
-        repairedBlobs++;
-      } else {
-        newBlobs++;
+        mkdirSync(destDir, { recursive: true });
+        renameSync(item.stagePath, dest); // 同一库文件系统内原子改名
       }
-      mkdirSync(destDir, { recursive: true });
-      renameSync(item.stagePath, dest); // 同一库文件系统内原子改名
     }
 
     // 故障注入：模拟提交前被 kill -9（载荷已提升、租约仍在、版本未发布）
@@ -228,6 +244,8 @@ export function runSave(root: string, sourceDir: string, options: { message?: st
       reusedBlobs,
       newBlobs,
       repairedBlobs,
+      packsCreated,
+      storage: cfg.storage,
     };
   } catch (err) {
     // 失败清理：删除本保存暂存；撤销租约。版本状态从未被修改。
@@ -251,9 +269,116 @@ export function runSave(root: string, sourceDir: string, options: { message?: st
   }
 }
 
-function addLeaseBlob(root: string, leaseId: string, hash: string): void {
+function addLeaseBlobs(root: string, leaseId: string, hashes: string[]): void {
+  if (hashes.length === 0) return;
   withMetaLock(root, (meta) => {
     const lease = meta.leases.find((l) => l.id === leaseId);
-    if (lease && !lease.blobs.includes(hash)) lease.blobs.push(hash);
+    if (!lease) return;
+    for (const h of hashes) {
+      if (!lease.blobs.includes(h)) lease.blobs.push(h);
+    }
   });
+}
+
+interface PackPromotionResult {
+  reused: number;
+  new: number;
+  repaired: number;
+  packsCreated: number;
+}
+
+/**
+ * pack 布局下把暂存条目提升为卷内载荷。
+ *
+ * 与扁平布局同一套规则：
+ * - 哈希已存在且复用前 sha256+大小校验通过 → 复用，删除本份暂存；
+ * - 已存在但校验失败 → 不复用，用本次完好字节写入新卷修复（repaired）；
+ * - 同一保存内跨路径的同内容条目只落一份卷数据，其余计复用；
+ * - 新条目按 packTargetBytes 做条目边界分批，每批原子写成一个自描述卷；
+ *   512 份 4 KiB、target=256 KiB 时恰好 8 个正式卷文件。
+ */
+function promotePackItems(root: string, items: StagedFile[], targetBytes: number): PackPromotionResult {
+  const p = resolvePaths(root);
+  const locationIndex = buildLocationIndex(p.blobsDir);
+  // 复用前校验：同一卷只全量哈希巡检一次，多个条目复用同一卷时不重复计算
+  const verifyAt = createLocationVerifier();
+
+  let reused = 0;
+  let fresh = 0;
+  let repaired = 0;
+  let packsCreated = 0;
+
+  let batch: StagedFile[] = [];
+  let batchBytes = 0;
+  /** 当前尚未落卷的批次中已包含的哈希（同保存内去重）。 */
+  const batchHashes = new Set<string>();
+
+  const flushBatch = (): void => {
+    if (batch.length === 0) return;
+    const seq = nextPackSeq(p.blobsDir);
+    const index = writePackFromStageFiles(
+      p.blobsDir,
+      seq,
+      batch.map((it) => ({ hash: it.entry.hash, size: it.entry.size, stagePath: it.stagePath })),
+    );
+    packsCreated++;
+    for (const e of index.entries) {
+      locationIndex.set(e.hash, { kind: 'pack', hash: e.hash, size: e.size, pack: index, entry: e });
+    }
+    for (const it of batch) {
+      try {
+        unlinkSync(it.stagePath);
+      } catch {
+        /* 暂存清理在保存末尾还会整目录 rm */
+      }
+    }
+    batch = [];
+    batchBytes = 0;
+    batchHashes.clear();
+  };
+
+  for (const item of items) {
+    const hash = item.entry.hash;
+
+    // 同批次内已有相同内容（跨路径重复）：第一份随卷落盘，其余复用
+    if (batchHashes.has(hash)) {
+      try {
+        unlinkSync(item.stagePath);
+      } catch {
+        /* ignore */
+      }
+      reused++;
+      continue;
+    }
+
+    const existing = locationIndex.get(hash);
+    if (existing) {
+      const integrity = verifyAt(existing, hash, item.entry.size);
+      if (integrity.ok) {
+        // 复用既有完好载荷（卷区间或扁平文件），删除本份暂存副本
+        try {
+          unlinkSync(item.stagePath);
+        } catch {
+          /* ignore */
+        }
+        reused++;
+        continue;
+      }
+      // 复用前校验发现既有载荷损坏：不用它去重，用本次源字节写入新卷完成自愈
+      repaired++;
+    } else {
+      fresh++;
+    }
+
+    // 按数据字节目标分批（单条超大载荷独占一卷，不在条目中间拆分）
+    if (batch.length > 0 && batchBytes + item.entry.size > targetBytes) {
+      flushBatch();
+    }
+    batch.push(item);
+    batchBytes += item.entry.size;
+    batchHashes.add(hash);
+  }
+  flushBatch();
+
+  return { reused, new: fresh, repaired, packsCreated };
 }

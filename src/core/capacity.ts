@@ -2,6 +2,8 @@ import { readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { resolvePaths, blobPath } from './library.js';
 import { walkRegularFiles } from './fs-util.js';
+import { buildLocationIndex, scanPackFiles } from './pack-store.js';
+import type { PackScanInfo } from './pack-store.js';
 import type { FileEntry, LibraryMeta, VersionRecord } from './types.js';
 
 /** 所有可见版本引用的哈希 -> 原始字节数（去重后的历史内容集）。 */
@@ -50,19 +52,27 @@ export interface StagingFileInfo {
 export interface ContentScan {
   blobs: BlobDiskInfo[];
   blobBytes: number;
+  /** pack 卷扫描结果（正式卷 + 临时残留） */
+  packs: PackScanInfo[];
+  /** 正式卷文件物理字节（stat 实际大小，含卷头/索引/尾注） */
+  packBytes: number;
+  /** 卷内全部逻辑条目原始字节之和（去重前的卷内条目口径） */
+  packPayloadBytes: number;
+  /** packs 目录下非卷临时/残留文件字节（搬运中的新副本等） */
+  packTempBytes: number;
   staging: StagingFileInfo[];
   stagingBytes: number;
-  /** 入库峰值口径：内容区全部物理副本字节（blobs + staging），每份按原始字节计 */
+  /** 入库峰值口径：内容区全部物理副本字节（扁平载荷 + 卷 + 卷临时 + staging），每份按实际/原始字节计 */
   contentTotal: number;
 }
 
-/** 扫描库内容区（blobs 与 staging），得到物理字节账。 */
+/** 扫描库内容区（blobs 扁平载荷、packs 卷、staging），得到物理字节账。 */
 export function scanContent(root: string): ContentScan {
   const p = resolvePaths(root);
   const blobs: BlobDiskInfo[] = [];
   let blobBytes = 0;
 
-  // blobs 两级分片：blobs/ab/<hash>
+  // blobs 两级分片：blobs/ab/<hash>（传统扁平布局）
   if (existsDir(p.blobsDir)) {
     for (const shard of readdirSync(p.blobsDir, { withFileTypes: true })) {
       if (!shard.isDirectory() || !/^[0-9a-f]{2}$/.test(shard.name)) continue;
@@ -75,6 +85,13 @@ export function scanContent(root: string): ContentScan {
         blobBytes += size;
       }
     }
+  }
+
+  // blobs/packs/vol-*.pack（打包布局）
+  const packScan = scanPackFiles(p.blobsDir);
+  let packPayloadBytes = 0;
+  for (const pk of packScan.packs) {
+    if (pk.index) for (const e of pk.index.entries) packPayloadBytes += e.size;
   }
 
   const staging: StagingFileInfo[] = [];
@@ -90,7 +107,17 @@ export function scanContent(root: string): ContentScan {
     }
   }
 
-  return { blobs, blobBytes, staging, stagingBytes, contentTotal: blobBytes + stagingBytes };
+  return {
+    blobs,
+    blobBytes,
+    packs: packScan.packs,
+    packBytes: packScan.packBytes,
+    packPayloadBytes,
+    packTempBytes: packScan.tempBytes,
+    staging,
+    stagingBytes,
+    contentTotal: blobBytes + packScan.packBytes + packScan.tempBytes + stagingBytes,
+  };
 }
 
 function existsDir(path: string): boolean {
@@ -158,18 +185,27 @@ export interface Accounting {
   historyUsed: number;
   historyCapacity: number;
   historyRemaining: number;
+  /** 扁平哈希载荷文件数（blobs/xx/<hash>） */
   blobFileCount: number;
   blobBytesOnDisk: number;
+  /** pack 卷文件数（blobs/packs/vol-*.pack） */
+  packFileCount: number;
+  /** pack 卷文件物理字节（含卷头/索引/尾注） */
+  packBytesOnDisk: number;
+  /** pack 卷内逻辑条目原始字节之和 */
+  packPayloadBytes: number;
+  /** packs 目录临时/残留字节 */
+  packTempBytes: number;
   stagingBytes: number;
   stagingFileCount: number;
   contentTotal: number;
   ingestPeak: number;
   peakRemaining: number;
-  /** 被可见版本引用的磁盘载荷字节（按磁盘实际大小） */
+  /** 被可见版本引用的逻辑载荷字节（按原始大小，去重口径） */
   liveBlobBytes: number;
   /** 仅被活跃租约（如进行中的恢复）固定的载荷字节 */
   leasePinnedBytes: number;
-  /** 既无可见版本引用、也无租约固定的载荷字节（淘汰未回收 + 孤儿） */
+  /** 既无可见版本引用、也无租约固定的载荷字节（淘汰未回收 + 孤儿，含混合卷内垃圾条目） */
   garbageBytes: number;
   garbageBlobCount: number;
 }
@@ -185,11 +221,24 @@ export function accounting(root: string, meta: LibraryMeta): Accounting {
   let garbageBytes = 0;
   let garbageBlobCount = 0;
 
+  // 扁平载荷：每个磁盘文件即一个逻辑哈希
   for (const b of scan.blobs) {
     if (visible.has(b.hash)) liveBlobBytes += b.size;
     else if (pinned.has(b.hash)) leasePinnedBytes += b.size;
     else {
       garbageBytes += b.size;
+      garbageBlobCount++;
+    }
+  }
+
+  // pack 卷：按统一位置索引对“每个逻辑哈希”分类（压缩重叠期新旧卷中的同一哈希只计一次）
+  const locations = buildLocationIndex(resolvePaths(root).blobsDir);
+  for (const loc of locations.values()) {
+    if (loc.kind !== 'pack') continue;
+    if (visible.has(loc.hash)) liveBlobBytes += loc.size;
+    else if (pinned.has(loc.hash)) leasePinnedBytes += loc.size;
+    else {
+      garbageBytes += loc.size;
       garbageBlobCount++;
     }
   }
@@ -201,6 +250,10 @@ export function accounting(root: string, meta: LibraryMeta): Accounting {
     historyRemaining: Math.max(0, meta.config.historyCapacity - historyUsed),
     blobFileCount: scan.blobs.length,
     blobBytesOnDisk: scan.blobBytes,
+    packFileCount: scan.packs.length,
+    packBytesOnDisk: scan.packBytes,
+    packPayloadBytes: scan.packPayloadBytes,
+    packTempBytes: scan.packTempBytes,
     stagingBytes: scan.stagingBytes,
     stagingFileCount: scan.staging.length,
     contentTotal: scan.contentTotal,

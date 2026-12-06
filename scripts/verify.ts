@@ -12,11 +12,16 @@
  *  4. 损坏内容：恢复报告受影响文件且目标不发布；其他版本可恢复；check 报警；
  *     保存复用前校验并自愈损坏载荷
  *  5. kill -9：提交前/暂存中两种崩溃；重开只见完整提交；死租约/死锁恢复；残留可回收
+ *  6. 512 份 4KiB 不同素材打包归档（正式载荷区 ≤8 个卷文件）；原路径/字节恢复；
+ *     半版保留+在线收紧历史容量淘汰旧版；暂停的旧恢复读全 512 份；新恢复按当前列表拒绝旧版；
+ *     恢复结束后 GC 整卷删除实释额外 1MiB；保留素材完整恢复；重复保存走卷复用前校验
+ *  7. 256KiB 峰值余量下的卷压缩：新旧副本同计上限、超峰挂起；GC 被 SIGKILL 后
+ *     重开仍可恢复可见版本，续跑累计释放 1MiB；峰值门控微场景；旧扁平库按原版本编号兼容
  */
 import { spawn, spawnSync } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -149,6 +154,21 @@ async function waitFor(predicate: () => boolean, timeoutMs = 10_000, intervalMs 
   return predicate();
 }
 
+/** 直接轮询 library.json 等待某个 restore 租约出现（避免高频拉起 CLI 子进程）。 */
+async function waitForRestoreLease(lib: string, seq: number, fileCount: number, timeoutMs = 12_000): Promise<boolean> {
+  const metaFile = join(lib, 'library.json');
+  return waitFor(() => {
+    try {
+      const meta = readJsonFile(metaFile);
+      return meta.leases?.some(
+        (l: any) => l.kind === 'restore' && l.restore?.seq === seq && l.restore?.files?.length === fileCount,
+      ) === true;
+    } catch {
+      return false;
+    }
+  }, timeoutMs, 100);
+}
+
 // ---------------------------------------------------------------------------
 // 文件/夹具辅助
 // ---------------------------------------------------------------------------
@@ -251,6 +271,31 @@ function countFiles(dir: string): number {
 function totalFileBytes(dir: string): number {
   if (!existsSync(dir)) return 0;
   return walkRelative(dir).reduce((s, rel) => s + statSync(join(dir, rel)).size, 0);
+}
+
+/** pack 布局：列出 blobs/packs 下的正式卷文件（vol-XXXXXX.pack），按序号排序。 */
+function listPackFiles(lib: string): string[] {
+  const dir = join(lib, 'blobs', 'packs');
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir)
+    .filter((n) => /^vol-\d{6}\.pack$/.test(n))
+    .sort();
+}
+
+function readJsonFile(file: string): any {
+  return JSON.parse(readFileSync(file, 'utf8'));
+}
+
+/** 从已有源树中复制指定相对路径子集（保留相对目录与逐字节内容）。 */
+function copyTreeSubset(src: string, dst: string, rels: string[]): void {
+  rmSync(dst, { recursive: true, force: true });
+  mkdirSync(dst, { recursive: true });
+  for (const rel of rels) {
+    const from = join(src, rel);
+    const to = join(dst, rel);
+    mkdirSync(dirname(to), { recursive: true });
+    copyFileSync(from, to);
+  }
 }
 
 /** 计算若干源树全部文件的哈希去重字节并集（模拟历史容量口径）。 */
@@ -708,6 +753,358 @@ async function main(): Promise<number> {
     const restoreCrashTree = runCli(['restore', '--root', lib2, '2', join(s2, 'r-crash-tree')]);
     check('重新保存的树可完整恢复', restoreCrashTree.code === 0, restoreCrashTree.stderr);
     assertTreeEqual('恢复的崩溃树与源一致', WCrash, join(s2, 'r-crash-tree'));
+  }
+
+  // =========================================================================
+  // 场景 6 / 7：512×4KiB 打包载荷（≤8 卷文件）· 半版淘汰 · 暂停旧恢复读全量
+  //           · 恢复后 GC 实释 1 MiB · 保留素材完整恢复 · 旧扁平库按编号兼容
+  // =========================================================================
+  // 场景 6/7 共用的确定性大素材：512 份两两不同、每份恰好 4096 B。
+  const BIG = join(WORK, 'big');
+  const BIG_OLD = join(BIG, 'old-512');
+  const BIG_CONTIG = join(BIG, 'half-contig'); // 前 256 份（按排序恰好填满前 4 卷）
+  const BIG_STRIDE = join(BIG, 'half-stride'); // 偶数 256 份（每卷一半存活/一半垃圾）
+  const bigFiles: Array<[rel: string, size: number, seed: number]> = [];
+  for (let i = 0; i < 512; i++) {
+    bigFiles.push([`mat/asset_${String(i).padStart(4, '0')}.bin`, 4096, 7000 + i]);
+  }
+  makeTree(BIG_OLD, bigFiles);
+  const bigRels = walkRelative(BIG_OLD);
+  check('大素材：512 个相对路径文件，每份恰好 4096 B',
+    bigRels.length === 512 && bigRels.every((r) => statSync(join(BIG_OLD, r)).size === 4096),
+    `files=${bigRels.length}`);
+  const bigHashes = new Set(bigRels.map((r) => sha256File(join(BIG_OLD, r))));
+  check('大素材：512 份内容两两不同（512 个不同 sha256）', bigHashes.size === 512, `hashes=${bigHashes.size}`);
+  const allBigRels = bigFiles.map(([rel]) => rel);
+  copyTreeSubset(BIG_OLD, BIG_CONTIG, allBigRels.slice(0, 256));
+  copyTreeSubset(BIG_OLD, BIG_STRIDE, allBigRels.filter((_, i) => i % 2 === 0));
+  check('两个半版素材树各 256 份且与旧版同路径同字节',
+    walkRelative(BIG_CONTIG).length === 256 &&
+    walkRelative(BIG_STRIDE).length === 256 &&
+    walkRelative(BIG_CONTIG).every((r) => sha256File(join(BIG_CONTIG, r)) === sha256File(join(BIG_OLD, r))));
+
+  // -------------------------------------------------------------------------
+  section('场景 6 / 7：512×4KiB 打包归档（正式载荷区 ≤8 文件）· 半版淘汰 · 暂停旧恢复 · GC 实释 1MiB');
+  // -------------------------------------------------------------------------
+  {
+    const s = join(WORK, 's6');
+    const lib = join(s, 'lib');
+    const barrier = join(s, 'release.barrier');
+    const heldTarget = join(s, 'restored-held-old');
+    const retryTarget = join(s, 'restored-evicted-retry');
+    const halfTarget = join(s, 'restored-half-v2');
+    const v3Target = join(s, 'restored-v3');
+    rmSync(barrier, { force: true });
+
+    // 历史容量先按完整旧版 2MiB 初始化；峰值给足（紧峰值的压缩剧场在场景 7）
+    const init = runCli([
+      'init', '--root', lib,
+      '--history-capacity', '2MiB', '--ingest-peak', '16MiB',
+      '--storage', 'pack', '--pack-target', '256KiB',
+    ]);
+    check('场景6 init pack 布局 / 卷目标 256KiB 退出码 0', init.code === 0, init.stderr);
+
+    const sv1 = runJson(['save', '--root', lib, BIG_OLD, '-m', '512 份 4KiB 素材旧版']);
+    check('场景6 归档 #1：512 文件全部新增逻辑载荷',
+      sv1?.ok === true && sv1.seq === 1 && sv1.fileCount === 512 && sv1.newBlobs === 512 && sv1.reusedBlobs === 0,
+      JSON.stringify(sv1).slice(0, 240));
+    check('场景6 一次保存恰好写出 8 个 pack 卷（512×4KiB / 256KiB）', sv1?.packsCreated === 8, `packsCreated=${sv1?.packsCreated}`);
+    const packsAfterV1 = listPackFiles(lib);
+    check('场景6 正式载荷区文件数最多 8（实测恰好 8 个 vol 文件，无扁平哈希文件）',
+      packsAfterV1.length === 8 && countFiles(join(lib, 'blobs')) === 8,
+      `packs=${packsAfterV1.length} blobsFiles=${countFiles(join(lib, 'blobs'))}: ${packsAfterV1.join(',')}`);
+    let st = runJson(['stats', '--root', lib]).accounting;
+    check('场景6 容量账：8 卷物理在账、卷内逻辑载荷恰 2 MiB、历史占用 2 MiB',
+      st.packFileCount === 8 && st.packPayloadBytes === 2 * 1024 * 1024 && st.historyUsed === 2 * 1024 * 1024 &&
+      st.contentTotal === st.packBytesOnDisk && st.garbageBytes === 0,
+      JSON.stringify({ pf: st.packFileCount, pp: st.packPayloadBytes, h: st.historyUsed, c: st.contentTotal }));
+
+    // 治理策略收紧：历史容量降到 1MiB（只保留一半）；在线 config 沿用原有容量规则
+    const cfgH = runJson(['config', '--root', lib, '--history-capacity', '1MiB']);
+    check('场景6 在线收紧 historyCapacity=1MiB', cfgH?.ok === true && cfgH.config.historyCapacity === 1024 * 1024, JSON.stringify(cfgH));
+
+    // 启动暂停在读取前的旧版 #1 恢复（独立进程 + restore 租约固定全部 512 哈希）
+    const held = startCli([
+      'restore', '--root', lib, '1', heldTarget,
+      '--hold-ms', '60000', '--hold-barrier', barrier, '--json',
+    ]);
+    const leaseSeen = await waitForRestoreLease(lib, 1, 512);
+    check('场景6 暂停的旧版恢复已建租约并固定 #1 的 512 份载荷', leaseSeen);
+
+    // 暂停期间保存“保留一半”的新版：并集 2MiB > 1MiB → 最小淘汰最旧 #1；半版自身恰 1MiB
+    const sv2 = runJson(['save', '--root', lib, BIG_CONTIG, '-m', '新版只保留前半 256 份']);
+    check('场景6 半版 #2 保存成功：复用 256 份卷载荷（复用前逐份哈希校验）、0 新增、淘汰 #1',
+      sv2?.seq === 2 && sv2.reusedBlobs === 256 && sv2.newBlobs === 0 &&
+      Array.isArray(sv2.evicted) && sv2.evicted.length === 1 && sv2.evicted[0].seq === 1 &&
+      sv2.dedupBytesAfter === 1024 * 1024,
+      JSON.stringify({ reused: sv2?.reusedBlobs, new: sv2?.newBlobs, ev: sv2?.evicted, dedup: sv2?.dedupBytesAfter }));
+    const listNow = runJson(['list', '--root', lib]);
+    check('场景6 其他进程此刻只看到 [#2]（新版与淘汰原子生效）',
+      JSON.stringify(listNow.versions.map((v: any) => v.seq)) === '[2]');
+
+    // 暂停期间 GC：租约 + 可见版本覆盖全部卷条目 → 一个卷都不能动
+    const gcHeld = runJson(['gc', '--root', lib]);
+    check('场景6 暂停恢复期间 GC 不删除/压缩任何卷（8 卷全部被根保留）',
+      gcHeld?.removedPacks === 0 && gcHeld?.compactedPacks === 0 && gcHeld?.keptRootedPacks === 8 &&
+      gcHeld?.compaction?.status === 'none',
+      JSON.stringify({ rp: gcHeld?.removedPacks, cp: gcHeld?.compactedPacks, kept: gcHeld?.keptRootedPacks, st: gcHeld?.compaction?.status }));
+    check('场景6 GC 后 8 个卷仍全部在盘', listPackFiles(lib).length === 8);
+
+    // 放行暂停的旧版恢复：按租约清单从卷中读完全部 512 份并原子发布
+    writeFileSync(barrier, 'release\n');
+    const heldExit = await waitChildClose(held, 30_000);
+    const heldOut = held.output();
+    check('场景6 暂停旧版恢复进程正常退出（code 0）', heldExit.code === 0 && heldExit.signal === null,
+      `exit=${heldExit.code} signal=${heldExit.signal}\n${heldOut.slice(-500)}`);
+    let heldJson: any = null;
+    try { heldJson = parseJsonLoose(heldOut); } catch (err) { check('场景6 暂停恢复输出可解析 JSON', false, failDetail(err)); }
+    check('场景6 已开始的旧恢复按租约读完被淘汰的 #1（seq=1，512 文件）',
+      heldJson?.ok === true && heldJson.seq === 1 && heldJson.fileCount === 512 && heldJson.bytes === 512 * 4096,
+      heldOut.slice(-300));
+    assertTreeEqual('场景6 暂停的旧版恢复与 512 份原素材按原路径/原字节完全一致', BIG_OLD, heldTarget);
+
+    // 新发起的恢复只按当前版本列表：#1 已淘汰 → 码 4，且不创建目标
+    const retry = runCli(['restore', '--root', lib, '1', retryTarget]);
+    check('场景6 恢复结束后新发起的 #1 恢复被拒绝（码 4）',
+      retry.code === 4 && retry.stderr.includes('找不到版本'), retry.stderr.slice(0, 200));
+    check('场景6 被拒绝的恢复未创建目标目录', !existsSync(retryTarget));
+
+    // 旧恢复租约释放后 GC：前 4 卷全是 #2 存活条目，后 4 卷整卷无主 → 实释额外 1 MiB 载荷
+    const beforeGc6 = runJson(['stats', '--root', lib]).accounting;
+    const gc6 = runJson(['gc', '--root', lib]);
+    check('场景6 GC 整卷删除 4 个无主卷并回收逻辑载荷恰好 1 MiB',
+      gc6?.removedPacks === 4 && gc6?.removedPackPayloadBytes === 1024 * 1024 && gc6?.compactedPacks === 0 &&
+      gc6?.compaction?.status === 'completed' && gc6?.compaction?.cumulativeReclaimedBytes === 1024 * 1024,
+      JSON.stringify({ rp: gc6?.removedPacks, rpb: gc6?.removedPackPayloadBytes, cp: gc6?.compactedPacks, c: gc6?.compaction }));
+    st = runJson(['stats', '--root', lib]).accounting;
+    check('场景6 GC 实际释放 ≥1 MiB 物理载荷（内容区字节差与删卷字节一致）',
+      beforeGc6.contentTotal - st.contentTotal === gc6.removedPackBytes &&
+      beforeGc6.contentTotal - st.contentTotal >= 1024 * 1024,
+      `before=${beforeGc6.contentTotal} after=${st.contentTotal} removedPackBytes=${gc6.removedPackBytes}`);
+    check('场景6 GC 后只剩前 4 卷 vol-000001..000004、逻辑载荷 1MiB、垃圾 0',
+      JSON.stringify(listPackFiles(lib)) === JSON.stringify([
+        'vol-000001.pack', 'vol-000002.pack', 'vol-000003.pack', 'vol-000004.pack',
+      ]) &&
+      st.packFileCount === 4 && st.packPayloadBytes === 1024 * 1024 && st.garbageBytes === 0 &&
+      st.liveBlobBytes === 1024 * 1024 && st.historyUsed === 1024 * 1024,
+      `packs=${listPackFiles(lib).join(',')} stats=${JSON.stringify({ pf: st.packFileCount, pp: st.packPayloadBytes, g: st.garbageBytes, live: st.liveBlobBytes })}`);
+
+    // 保留的半版素材仍可按版本号完整恢复
+    const rHalf = runCli(['restore', '--root', lib, '2', halfTarget]);
+    check('场景6 保留的当前 #2 可恢复（码 0）', rHalf.code === 0, `${rHalf.stdout}\n${rHalf.stderr}`);
+    assertTreeEqual('场景6 GC 后保留的 256 份素材按原路径/字节完整恢复', BIG_CONTIG, halfTarget);
+
+    // 再次保存同一半版：全部命中卷内既有载荷，复用前校验通过，0 新增、不淘汰
+    const sv3 = runJson(['save', '--root', lib, BIG_CONTIG, '-m', '重复归档半版（验证卷复用校验）']);
+    check('场景6 重复保存半版：256 份全部复用（含复用前哈希校验）、0 新增、无淘汰',
+      sv3?.seq === 3 && sv3.reusedBlobs === 256 && sv3.newBlobs === 0 && sv3.evicted.length === 0,
+      JSON.stringify({ seq: sv3?.seq, reused: sv3?.reusedBlobs, new: sv3?.newBlobs, ev: sv3?.evicted }));
+    const rV3 = runCli(['restore', '--root', lib, '3', v3Target]);
+    check('场景6 新版本 #3 按编号恢复成功', rV3.code === 0, rV3.stderr);
+    assertTreeEqual('场景6 #3 恢复内容与半版源树逐字节一致', BIG_CONTIG, v3Target);
+
+    const check6 = runCli(['check', '--root', lib, '--json']);
+    const check6Json = JSON.parse(check6.stdout);
+    check('场景6 pack 库 check 全部通过（退出码 0，256 卷条目哈希一致）',
+      check6.code === 0 && check6Json.ok === true && check6Json.packEntriesChecked === 256 && check6Json.corrupt.length === 0,
+      check6.stdout.slice(0, 300));
+  }
+
+  // -------------------------------------------------------------------------
+  section('场景 7 / 7：256KiB 峰值余量下的增量压缩 · 新旧副本同计上限 · kill -9 后续跑累计释放 1MiB · 旧库兼容');
+  // -------------------------------------------------------------------------
+  {
+    const s = join(WORK, 's7');
+    const lib = join(s, 'lib');
+    const journalFile = join(lib, 'gc', 'compaction-journal.json');
+    const reopenedTarget = join(s, 'reopened-v2');
+    const finalTarget = join(s, 'final-v2');
+
+    runCli(['init', '--root', lib,
+      '--history-capacity', '2MiB', '--ingest-peak', '16MiB',
+      '--storage', 'pack', '--pack-target', '256KiB']);
+    const sv1 = runJson(['save', '--root', lib, BIG_OLD, '-m', '512 份交错半版旧库']);
+    check('场景7 初始归档 #1：512 新增 / 8 卷', sv1?.seq === 1 && sv1.newBlobs === 512 && sv1.packsCreated === 8, JSON.stringify(sv1).slice(0, 200));
+    check('场景7 初始正式载荷区恰 8 个卷', listPackFiles(lib).length === 8);
+
+    runJson(['config', '--root', lib, '--history-capacity', '1MiB']);
+    const sv2 = runJson(['save', '--root', lib, BIG_STRIDE, '-m', '新版保留偶数 256 份（每卷半活半垃圾）']);
+    check('场景7 交错半版 #2：复用 256、淘汰 #1；8 个卷每个含 32 存活 + 32 垃圾',
+      sv2?.seq === 2 && sv2.reusedBlobs === 256 && sv2.newBlobs === 0 && sv2.evicted?.[0]?.seq === 1 &&
+      sv2.dedupBytesAfter === 1024 * 1024,
+      JSON.stringify({ reused: sv2?.reusedBlobs, ev: sv2?.evicted }));
+    check('场景7 当前可见版本仅 [#2]',
+      JSON.stringify(runJson(['list', '--root', lib]).versions.map((v: any) => v.seq)) === '[2]');
+
+    // 回收开始时把峰值精确设为“当前内容区 + 256 KiB 余量”
+    const c0 = runJson(['stats', '--root', lib]).accounting.contentTotal;
+    const peakAtGcStart = c0 + 256 * 1024;
+    runJson(['config', '--root', lib, '--ingest-peak', String(peakAtGcStart)]);
+    const stPeak = runJson(['stats', '--root', lib]).accounting;
+    check('场景7 GC 开始时峰值余量恰为 256 KiB',
+      stPeak.ingestPeak === peakAtGcStart && stPeak.peakRemaining === 256 * 1024,
+      JSON.stringify({ peak: stPeak.ingestPeak, remaining: stPeak.peakRemaining, c0 }));
+
+    // dry-run 计划：8 个混合卷压缩作业；投影必须把旧卷 + 新卷副本同时计入且不越峰
+    const blobsBytesBeforeDry = totalFileBytes(join(lib, 'blobs'));
+    const dry = runJson(['gc', '--root', lib, '--dry-run']);
+    const dc = dry?.compaction;
+    check('场景7 dry-run 规划 8 个 compact 作业、0 个整卷删除、计划回收 1 MiB',
+      dry?.dryRun === true && dc?.status === 'planned' && dc?.jobsTotal === 8 && dc?.compactJobs === 8 &&
+      dc?.deleteJobs === 0 && dc?.totalReclaimPayloadBytes === 1024 * 1024,
+      JSON.stringify(dc ? { st: dc.status, total: dc.jobsTotal, cmp: dc.compactJobs, reclaim: dc.totalReclaimPayloadBytes } : dry));
+    const j0 = dc?.jobs?.[0];
+    check('场景7 首个搬运作业搬运 32×4KiB=128KiB 存活数据，新卷物理字节略大于此',
+      j0?.kind === 'compact-pack' && j0.liveEntryBytes === 131072 && j0.newPackBytes > 131072 && j0.newPackBytes < 131072 + 8192,
+      JSON.stringify(j0));
+    check('场景7 搬运峰值投影 = 当前内容（含旧卷）+ 新卷副本，且全程 ≤ 峰值上限',
+      j0?.projectedContentBytes === c0 + j0?.newPackBytes && dc.maxProjectedContent <= peakAtGcStart &&
+      dc.maxProjectedContent > c0,
+      `j0proj=${j0?.projectedContentBytes} c0=${c0} new=${j0?.newPackBytes} max=${dc.maxProjectedContent} peak=${peakAtGcStart}`);
+    check('场景7 dry-run 不改动磁盘：仍 8 卷、blobs 字节不变',
+      listPackFiles(lib).length === 8 && totalFileBytes(join(lib, 'blobs')) === blobsBytesBeforeDry,
+      `before=${blobsBytesBeforeDry} after=${totalFileBytes(join(lib, 'blobs'))}`);
+
+    // 正式 GC：完成 3 个卷作业后被强杀（检查点已落日志）
+    const killGc = runCli([
+      'gc', '--root', lib,
+      '--fault', 'crash-mid-compact', '--fault-after-jobs', '3', '--json',
+    ], 30_000);
+    check('场景7 压缩 GC 在第 3 个作业后被 SIGKILL', killGc.signal === 'SIGKILL',
+      `code=${killGc.code} signal=${killGc.signal} stderr=${killGc.stderr.slice(0, 200)}`);
+    check('场景7 强杀后压缩日志存在且记录 3 个已完成作业 / 累计回收 384 KiB',
+      existsSync(journalFile), `journal=${journalFile}`);
+    const journalKilled = readJsonFile(journalFile);
+    check('场景7 日志状态 running：3 done / 5 pending，累计逻辑回收 3×128KiB=384KiB',
+      journalKilled.status === 'running' &&
+      journalKilled.jobs.filter((j: any) => j.state === 'done').length === 3 &&
+      journalKilled.jobs.filter((j: any) => j.state === 'pending').length === 5 &&
+      journalKilled.cumulativeReclaimPayloadBytes === 3 * 131072,
+      JSON.stringify({ st: journalKilled.status, done: journalKilled.jobs.map((j: any) => j.state), cum: journalKilled.cumulativeReclaimPayloadBytes }));
+    const packsKilled = listPackFiles(lib);
+    check('场景7 强杀后旧 vol-000001..000003 已删、新卷 vol-000009..000011 已落盘，其余 5 旧卷在位（共 8 卷）',
+      packsKilled.length === 8 &&
+      !packsKilled.includes('vol-000001.pack') && !packsKilled.includes('vol-000002.pack') && !packsKilled.includes('vol-000003.pack') &&
+      ['vol-000009.pack', 'vol-000010.pack', 'vol-000011.pack'].every((n) => packsKilled.includes(n)) &&
+      ['vol-000004.pack', 'vol-000005.pack', 'vol-000006.pack', 'vol-000007.pack', 'vol-000008.pack'].every((n) => packsKilled.includes(n)),
+      packsKilled.join(','));
+
+    // 重开：死 meta 锁按 PID 接管，可见版本仍只有 #2，且可直接按原编号恢复（跨新旧卷位置）
+    const listReopen = runJson(['list', '--root', lib]);
+    check('场景7 重开后 list 正常且只见完整提交 [#2]（死锁被接管）',
+      JSON.stringify(listReopen.versions.map((v: any) => v.seq)) === '[2]');
+    const rReopen = runCli(['restore', '--root', lib, '2', reopenedTarget]);
+    check('场景7 强杀重开后可见版本 #2 恢复退出码 0', rReopen.code === 0, `${rReopen.stdout}\n${rReopen.stderr}`);
+    assertTreeEqual('场景7 强杀后恢复的 #2 与交错半版源树逐字节一致（含已搬运新卷条目）', BIG_STRIDE, reopenedTarget);
+
+    // 续跑 GC：读日志完成剩余 5 个作业，累计释放达到额外 1 MiB
+    const gcResume = runJson(['gc', '--root', lib]);
+    const rc = gcResume?.compaction;
+    check('场景7 续跑 GC 完成剩余 5 作业：resumed=true、before=3、thisRun=5、status=completed',
+      rc?.status === 'completed' && rc?.resumed === true && rc?.jobsDoneBefore === 3 && rc?.jobsCompletedThisRun === 5 &&
+      gcResume.compactedPacks === 5,
+      JSON.stringify({ st: rc?.status, resumed: rc?.resumed, before: rc?.jobsDoneBefore, run: rc?.jobsCompletedThisRun, cp: gcResume?.compactedPacks }));
+    check('场景7 跨强杀累计回收额外 1 MiB（1048576 B），物理释放 ≥1 MiB',
+      rc?.cumulativeReclaimedBytes === 1024 * 1024 && rc?.cumulativePhysicalFreedBytes >= 1024 * 1024,
+      JSON.stringify({ cum: rc?.cumulativeReclaimedBytes, phys: rc?.cumulativePhysicalFreedBytes }));
+    check('场景7 续跑完成后压缩日志已清理', !existsSync(journalFile));
+    const stAfter = runJson(['stats', '--root', lib]).accounting;
+    check('场景7 最终内容区 = 8 个全新半满卷 / 逻辑载荷 1MiB / 垃圾 0 / 物理字节较开局减少 ≥1MiB',
+      listPackFiles(lib).length === 8 &&
+      stAfter.packFileCount === 8 && stAfter.packPayloadBytes === 1024 * 1024 && stAfter.garbageBytes === 0 &&
+      stAfter.liveBlobBytes === 1024 * 1024 && stAfter.contentTotal < c0 && c0 - stAfter.contentTotal >= 1024 * 1024,
+      JSON.stringify({ pf: stAfter.packFileCount, pp: stAfter.packPayloadBytes, g: stAfter.garbageBytes, live: stAfter.liveBlobBytes, c0, after: stAfter.contentTotal }));
+    const check7 = runCli(['check', '--root', lib, '--json']);
+    const check7Json = JSON.parse(check7.stdout);
+    check('场景7 续跑后 check 全部通过（8 卷 / 256 条目）',
+      check7.code === 0 && check7Json.ok === true && check7Json.packFilesChecked === 8 && check7Json.packEntriesChecked === 256 &&
+      check7Json.corrupt.length === 0, check7.stdout.slice(0, 300));
+    const rFinal = runCli(['restore', '--root', lib, 'latest', finalTarget]);
+    check('场景7 最终保留素材 latest 恢复码 0', rFinal.code === 0, rFinal.stderr);
+    assertTreeEqual('场景7 最终保留的 256 份交错素材完整恢复且字节一致', BIG_STRIDE, finalTarget);
+
+    // ---- 峰值门控的行为级微场景：余量连一个新卷都放不下时，GC 必须挂起且一字节不动 ----
+    const sp = join(WORK, 's7-peak');
+    const lp = join(sp, 'lib');
+    const P1 = join(sp, 'p1');
+    const P2 = join(sp, 'p2');
+    makeTree(P1, [
+      ['m/a0.bin', 4096, 81], ['m/a1.bin', 4096, 82],
+      ['m/a2.bin', 4096, 83], ['m/a3.bin', 4096, 84],
+    ]);
+    copyTreeSubset(P1, P2, ['m/a0.bin', 'm/a2.bin']);
+    runCli(['init', '--root', lp, '--history-capacity', '16384', '--ingest-peak', '1MiB',
+      '--storage', 'pack', '--pack-target', '8192']);
+    const mp1 = runJson(['save', '--root', lp, P1, '-m', '微场景 v1']);
+    check('峰值微场景：4×4KiB 按 8KiB 卷目标写成 2 卷', mp1?.seq === 1 && mp1.packsCreated === 2, JSON.stringify(mp1));
+    runJson(['config', '--root', lp, '--history-capacity', '8192']);
+    const mp2 = runJson(['save', '--root', lp, P2, '-m', '微场景半版']);
+    check('峰值微场景：半版 #2 复用 2 份并淘汰 #1', mp2?.seq === 2 && mp2.reusedBlobs === 2 && mp2.evicted?.[0]?.seq === 1);
+    const cMicro = runJson(['stats', '--root', lp]).accounting.contentTotal;
+    runJson(['config', '--root', lp, '--ingest-peak', String(cMicro + 2048)]); // 余量 2KiB < 新卷 4224B
+    const blocked = runJson(['gc', '--root', lp]);
+    check('峰值微场景：投影超峰时 GC 挂起（blocked-peak，0 作业完成）',
+      blocked?.compaction?.status === 'blocked-peak' && blocked.compaction.jobsCompletedThisRun === 0 &&
+      blocked.compaction.blockedJobId,
+      JSON.stringify(blocked?.compaction ? { st: blocked.compaction.status, run: blocked.compaction.jobsCompletedThisRun, blocked: blocked.compaction.blockedJobId } : blocked));
+    check('峰值微场景：挂起后 2 个旧卷与 blobs 字节均未变化',
+      listPackFiles(lp).length === 2 && totalFileBytes(join(lp, 'blobs')) === cMicro,
+      `cMicro=${cMicro} now=${totalFileBytes(join(lp, 'blobs'))}`);
+    runJson(['config', '--root', lp, '--ingest-peak', '1MiB']);
+    const unblocked = runJson(['gc', '--root', lp]);
+    check('峰值微场景：放宽峰值后续跑完成 2 个压缩作业、累计回收 8192B',
+      unblocked?.compaction?.status === 'completed' && unblocked.compaction.resumed === true &&
+      unblocked.compaction.jobsCompletedThisRun === 2 && unblocked.compaction.cumulativeReclaimedBytes === 8192 &&
+      unblocked.compactedPacks === 2,
+      JSON.stringify(unblocked?.compaction));
+    const stMicro = runJson(['stats', '--root', lp]).accounting;
+    check('峰值微场景：压缩后 2 卷、逻辑载荷 8192B、垃圾 0',
+      stMicro.packFileCount === 2 && stMicro.packPayloadBytes === 8192 && stMicro.garbageBytes === 0);
+    const rMicro = runCli(['restore', '--root', lp, '2', join(sp, 'out-v2')]);
+    check('峰值微场景：压缩后 #2 恢复码 0', rMicro.code === 0, rMicro.stderr);
+    assertTreeEqual('峰值微场景：恢复树与半版源一致', P2, join(sp, 'out-v2'));
+  }
+
+  // -------------------------------------------------------------------------
+  section('场景 7 附：旧版扁平库（format=1 / blobs/xx/<hash>）直接按原版本编号恢复');
+  // -------------------------------------------------------------------------
+  {
+    const so = join(WORK, 's7-old');
+    const lo = join(so, 'old-library');
+    const oldV1 = join(FIXTURES, 'studio-v1');
+    const oldV2 = join(FIXTURES, 'studio-v2');
+    // 不传 --storage：新代码对旧库默认 flat 布局，磁盘上就是升级前的传统结构
+    const initOld = runCli(['init', '--root', lo, '--history-capacity', '64MiB', '--ingest-peak', '128MiB']);
+    check('旧库兼容：以默认 flat 布局初始化/打开成功', initOld.code === 0, initOld.stderr);
+    const o1 = runJson(['save', '--root', lo, oldV1, '-m', '旧库 v1 开场']);
+    const o2 = runJson(['save', '--root', lo, oldV2, '-m', '旧库 v2 修订']);
+    check('旧库兼容：旧结构连续保存 #1/#2 成功', o1?.seq === 1 && o2?.seq === 2 && o2.reusedBlobs === 2, JSON.stringify({ o1, o2 }));
+
+    const oldMeta = readJsonFile(join(lo, 'library.json'));
+    check('旧库兼容：library.json 仍为 format=1 且 storage=flat（旧物理格式）',
+      oldMeta.format === 1 && oldMeta.config.storage === 'flat', JSON.stringify({ format: oldMeta.format, storage: oldMeta.config.storage }));
+    const expectedOldHashes = unionDedupBytes([oldV1, oldV2]).hashes.size;
+    check('旧库兼容：正式载荷仍是 blobs/ab/<sha256> 单文件（9 份去重载荷，无 packs 目录）',
+      countFiles(join(lo, 'blobs')) === expectedOldHashes && !existsSync(join(lo, 'blobs', 'packs')),
+      `flatFiles=${countFiles(join(lo, 'blobs'))} expected=${expectedOldHashes}`);
+
+    const rOld1 = runCli(['restore', '--root', lo, '1', join(so, 'out-v1')]);
+    check('旧库兼容：按原版本编号 1 恢复退出码 0', rOld1.code === 0, `${rOld1.stdout}\n${rOld1.stderr}`);
+    assertTreeEqual('旧库兼容：#1 恢复路径与字节等于 fixtures/studio-v1', oldV1, join(so, 'out-v1'));
+
+    const rOldV2 = runCli(['restore', '--root', lo, 'v2', join(so, 'out-v2')]);
+    check('旧库兼容：按 v2 选择器恢复退出码 0', rOldV2.code === 0, rOldV2.stderr);
+    assertTreeEqual('旧库兼容：v2 恢复路径与字节等于 fixtures/studio-v2', oldV2, join(so, 'out-v2'));
+
+    const oldList = runJson(['list', '--root', lo]);
+    const idPrefix: string = oldList.versions[1].id.slice(0, 8);
+    const rOldId = runCli(['restore', '--root', lo, idPrefix, join(so, 'out-id')]);
+    check('旧库兼容：按版本 ID 前缀恢复 #2 退出码 0', rOldId.code === 0, rOldId.stderr);
+    assertTreeEqual('旧库兼容：ID 前缀恢复内容等于 studio-v2', oldV2, join(so, 'out-id'));
+
+    const checkOld = runCli(['check', '--root', lo, '--json']);
+    check('旧库兼容：新代码 check 旧扁平库全部通过（码 0）',
+      checkOld.code === 0 && JSON.parse(checkOld.stdout).ok === true, checkOld.stdout.slice(0, 200));
   }
 
   // =========================================================================

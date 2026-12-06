@@ -1,7 +1,8 @@
-import { existsSync, mkdirSync, rmSync, renameSync, copyFileSync } from 'node:fs';
+import { existsSync, mkdirSync, rmSync, renameSync } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
 import { resolvePaths, withMetaLock } from './library.js';
-import { hashFile, randomId, sleepMs, validateRelativePath } from './fs-util.js';
+import { randomId, sleepMs, validateRelativePath } from './fs-util.js';
+import { buildLocationIndex, copyLocationTo } from './pack-store.js';
 import { SnapshotError } from './types.js';
 import type { RestoreCorruptFile, RestoreReport, VersionRecord } from './types.js';
 
@@ -50,7 +51,6 @@ export interface RestoreOptions {
  * 5. 无论成败都撤销租约并清理临时目录。
  */
 export function runRestore(root: string, selector: string, targetDir: string, options: RestoreOptions = {}): RestoreReport {
-  const p = resolvePaths(root);
   const targetAbs = resolve(targetDir);
 
   // 目标必须是尚不存在的新目录，保证“未发布”语义与原子 rename 不覆盖
@@ -95,25 +95,29 @@ export function runRestore(root: string, selector: string, targetDir: string, op
       }
     }
 
+    // 一次性建立 hash→物理位置映射（传统扁平载荷或 pack 卷区间）；
+    // 暂停点已过，这里按租约固定的完整清单逐个读取，与版本当前是否可见无关。
+    const locations = buildLocationIndex(resolvePaths(root).blobsDir);
+
     mkdirSync(tmpDir, { recursive: true });
     const corrupt: RestoreCorruptFile[] = [];
     let totalBytes = 0;
 
     for (const f of pin.files) {
       validateRelativePath(f.path);
-      const blobFile = `${p.blobsDir}/${f.hash.slice(0, 2)}/${f.hash}`;
       const dest = `${tmpDir}/${f.path}`;
       mkdirSync(dirname(dest), { recursive: true });
 
-      if (!existsSync(blobFile)) {
+      const loc = locations.get(f.hash);
+      if (!loc) {
         corrupt.push({ path: f.path, hash: f.hash, expectedSize: f.size, reason: 'missing' });
         rmSync(dest, { force: true });
         continue;
       }
 
       try {
-        copyFileSync(blobFile, dest);
-        const actual = hashFile(dest);
+        // 从扁平文件或卷区间流式复制到临时目标，边复制边重算 sha256/大小
+        const actual = copyLocationTo(dest, loc);
         if (actual.hash !== f.hash) {
           corrupt.push({
             path: f.path,

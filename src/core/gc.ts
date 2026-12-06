@@ -3,21 +3,27 @@ import { join } from 'node:path';
 import { resolvePaths, withMetaLock } from './library.js';
 import { leaseBlobSet, scanContent, visibleBlobMap } from './capacity.js';
 import { reapDeadLeases } from './leases.js';
+import { runPackGc } from './gc-packs.js';
 import { nowIso } from './fs-util.js';
-import type { GcReport } from './types.js';
+import type { GcFaultMode, GcReport } from './types.js';
 
 /**
  * 回收不再使用的内容。
  *
  * 根集合 = 所有可见版本引用的哈希 ∪ 所有活跃租约固定的哈希
  * （进行中的保存已提升载荷、进行中的恢复固定的版本，包括已被淘汰的版本）。
- * 不在根集合中的 blobs/ 文件删除；staging/ 下不属于活跃 save 租约的目录/散文件删除
- * （含强制终止留下的暂存）。先在元数据锁内确定根与清单并完成删除，
- * 因此与并发保存/恢复之间不存在“根集合快照过期”的窗口。
+ * - 扁平布局：不在根集合中的 blobs/ 文件直接删除；
+ * - pack 布局：整卷无主则删卷，混合卷在峰值余量约束下增量搬运压缩，
+ *   进度写日志、可被强杀后续跑（见 gc-packs.ts）；
+ * - staging/ 下不属于活跃 save 租约的目录/散文件删除（含强制终止留下的暂存）。
+ * 先在元数据锁内确定根与清单并完成删除，因此与并发保存/恢复之间不存在“根集合快照过期”的窗口。
  *
  * `dryRun` 只统计不删除。
  */
-export function runGc(root: string, options: { dryRun?: boolean } = {}): GcReport {
+export function runGc(
+  root: string,
+  options: { dryRun?: boolean; fault?: GcFaultMode; faultAfterJobs?: number } = {},
+): GcReport {
   const dryRun = options.dryRun === true;
   const p = resolvePaths(root);
 
@@ -29,7 +35,7 @@ export function runGc(root: string, options: { dryRun?: boolean } = {}): GcRepor
 
     const scan = scanContent(root);
 
-    // ---- 载荷回收 ----
+    // ---- 扁平载荷回收（blobs/ab/<hash>） ----
     let removedBlobs = 0;
     let removedBlobBytes = 0;
     let keptRootedBlobs = 0;
@@ -56,6 +62,13 @@ export function runGc(root: string, options: { dryRun?: boolean } = {}): GcRepor
     } else {
       removedBlobs = blobDeletions.length;
     }
+
+    // ---- pack 卷回收 / 压缩 Campaign（含峰值门控、日志续跑、故障注入） ----
+    const packOutcome = runPackGc(root, meta, roots, {
+      dryRun,
+      fault: options.fault ?? 'none',
+      faultAfterJobs: options.faultAfterJobs,
+    });
 
     // ---- 暂存回收：仅保留活跃 save 租约对应的 staging/<saveId> ----
     const activeSaveIds = new Set(
@@ -96,6 +109,15 @@ export function runGc(root: string, options: { dryRun?: boolean } = {}): GcRepor
       removedStagingItems,
       removedStagingBytes,
       keptRootedBlobs,
+      removedPacks: packOutcome.removedPacks,
+      removedPackBytes: packOutcome.removedPackBytes,
+      removedPackPayloadBytes: packOutcome.removedPackPayloadBytes,
+      compactedPacks: packOutcome.compactedPacks,
+      compactedGarbageBytes: packOutcome.compactedGarbageBytes,
+      packTempCleanedBytes: packOutcome.packTempCleanedBytes,
+      keptRootedPacks: packOutcome.keptRootedPacks,
+      keptRootedPackEntries: packOutcome.keptRootedPackEntries,
+      compaction: packOutcome.compaction,
     };
     meta.lastGcAt = nowIso();
     meta.lastGc = report;

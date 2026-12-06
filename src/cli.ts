@@ -34,10 +34,14 @@ interface ParsedArgs {
 
 const VALUE_FLAGS = new Set([
   'root', 'r', 'message', 'm', 'history-capacity', 'ingest-peak',
-  'hold-ms', 'hold-barrier', 'fault',
+  'hold-ms', 'hold-barrier', 'fault', 'fault-after-jobs',
+  'storage', 'pack-target', 'pack-size',
 ]);
 const BOOL_FLAGS = new Set(['json', 'dry-run', 'help', 'h', 'force']);
-const FLAG_ALIAS: Record<string, string> = { r: 'root', m: 'message', h: 'help' };
+const FLAG_ALIAS: Record<string, string> = {
+  r: 'root', m: 'message', h: 'help',
+  'pack-size': 'pack-target',
+};
 
 function parseArgs(argv: string[]): ParsedArgs {
   const [commandRaw, ...rest] = argv;
@@ -177,16 +181,44 @@ function printSaveHuman(r: SaveReport): void {
 
 function printGcHuman(r: GcReport): void {
   const mode = r.dryRun ? '（预演，未删除）' : '（已回收）';
-  process.stdout.write(
-    [
-      `\n🧹 垃圾回收 ${mode}`,
-      `  清理失效租约: ${r.reapedDeadLeases} 个`,
-      `  回收载荷: ${r.removedBlobs} 个文件 / ${formatBytes(r.removedBlobBytes)}`,
-      `  回收暂存: ${r.removedStagingItems} 项 / ${formatBytes(r.removedStagingBytes)}`,
-      `  保留根载荷（可见版本 + 活跃租约）: ${r.keptRootedBlobs} 个文件`,
-      '',
-    ].join('\n'),
-  );
+  const lines = [
+    `\n🧹 垃圾回收 ${mode}`,
+    `  清理失效租约: ${r.reapedDeadLeases} 个`,
+    `  回收扁平载荷: ${r.removedBlobs} 个文件 / ${formatBytes(r.removedBlobBytes)}`,
+    `  回收暂存: ${r.removedStagingItems} 项 / ${formatBytes(r.removedStagingBytes)}`,
+    `  保留根载荷（可见版本 + 活跃租约）: ${r.keptRootedBlobs} 个扁平文件`,
+  ];
+  if (r.compaction && r.compaction.status !== 'none') {
+    const c = r.compaction;
+    lines.push(
+      `  pack 卷: 整卷删除 ${r.removedPacks ?? 0} 卷 / 物理 ${formatBytes(r.removedPackBytes ?? 0)}` +
+        `（逻辑载荷 ${formatBytes(r.removedPackPayloadBytes ?? 0)}）`,
+    );
+    lines.push(
+      `           混合卷压缩搬运 ${r.compactedPacks ?? 0} 卷，回收垃圾 ${formatBytes(r.compactedGarbageBytes ?? 0)}；` +
+        `原样保留根卷 ${r.keptRootedPacks ?? 0} 卷 / ${r.keptRootedPackEntries ?? 0} 条目`,
+    );
+    if (c.status === 'planned') {
+      lines.push(
+        `  压缩计划: ${c.jobsTotal} 个作业（整卷删除 ${c.deleteJobs} / 压缩 ${c.compactJobs}），` +
+          `计划回收逻辑 ${formatBytes(c.totalReclaimPayloadBytes)}；峰值上限 ${formatBytes(c.peakLimit)}，` +
+          `搬运最大投影 ${formatBytes(c.maxProjectedContent)}（新旧副本均计入）`,
+      );
+    } else if (c.status === 'blocked-peak') {
+      lines.push(
+        `  ⚠ 峰值余量不足，压缩在作业 ${c.blockedJobId ?? '?'} 挂起：本次完成 ${c.jobsCompletedThisRun} 个，` +
+          `累计回收 ${formatBytes(c.cumulativeReclaimedBytes)}；日志已保留，调整 ingest-peak 或先释放空间后重跑 gc 续跑`,
+      );
+    } else if (c.status === 'completed') {
+      lines.push(
+        `  压缩 Campaign ${c.resumed ? '（崩溃后续跑）' : '（本次完成）'}: 本次作业 ${c.jobsCompletedThisRun} 个` +
+          (c.jobsDoneBefore ? `，续跑前已完成 ${c.jobsDoneBefore} 个` : '') +
+          `；累计回收逻辑 ${formatBytes(c.cumulativeReclaimedBytes)} / 物理 ${formatBytes(c.cumulativePhysicalFreedBytes)}`,
+      );
+    }
+  }
+  lines.push('');
+  process.stdout.write(lines.join('\n') + '\n');
 }
 
 // ---------------------------------------------------------------------------
@@ -205,54 +237,83 @@ const HELP = `
 
 命令:
   init [root] [--history-capacity <字节|大小>] [--ingest-peak <字节|大小>]
-      初始化快照库。容量示例: 500000、20KB、5MiB（K/M/G 按 1024 进制）
+       [--storage flat|pack] [--pack-target <字节|大小>]
+      初始化快照库。容量示例: 500000、20KB、5MiB（K/M/G 按 1024 进制）。
+      --storage flat（默认，旧版布局 blobs/ab/<hash>，旧库完全兼容）；
+      --storage pack 把多个载荷打包进 blobs/packs/vol-*.pack 自描述卷，
+      --pack-target 控制单卷数据上限（如 256KiB：512 份 4KiB 素材恰好 8 个卷文件）
   save <源目录> [-m <说明>] [--fault <crash-mid-stage|crash-before-commit>] [--json]
       把源目录中的普通文件按相对路径保存为一个新版本；相同内容跨路径/跨版本共享一份载荷
   list | ls [--json]
       列出当前可见的已提交版本（已被历史容量淘汰的版本不在其中）
   restore <版本> <新目标目录> [--hold-ms <毫秒>] [--hold-barrier <文件>] [--json]
       按原相对路径与字节把指定版本恢复到新目录；版本可用 latest、序号(如 1 或 v1)或 ID 前缀
-  gc [--dry-run] [--json]
-      回收不再被可见版本或进行中保存/恢复租约使用的载荷与残留暂存
+  gc [--dry-run] [--fault crash-mid-compact] [--fault-after-jobs <N>] [--json]
+      回收不再被可见版本或进行中保存/恢复租约使用的载荷与残留暂存；
+      pack 库会删除无主卷、对混合卷做峰值门控的增量压缩，进度落日志，
+      被强杀后重跑 gc 自动续跑并累计释放
   leases [--json]
       查看当前跨进程租约（暂停的恢复、进行中的保存）
   stats [--json]
-      查看两套容量账与内容区构成
+      查看两套容量账与内容区构成（扁平载荷 / pack 卷 / 暂存）
   check [--json]
-      校验全部载荷与可见引用的 sha256/大小完整性
+      校验全部扁平载荷、pack 卷条目与可见引用的 sha256/大小完整性
   config [--history-capacity <大小>] [--ingest-peak <大小>]
-      查看或修改容量配置（只影响后续保存的淘汰与峰值判定）
+      查看或修改容量配置（只影响后续保存的淘汰与峰值判定，也用于调整 GC 搬运余量）
   help
       显示本帮助
 
 容量语义:
   历史容量 = 所有可见版本去重内容字节；超限时从最旧版本起淘汰最少的版本。
-  入库峰值 = 保存全程库内容区（正式载荷 + 落盘暂存 + 已淘汰未回收载荷）的物理字节上限，
-            每份副本按原始字节计；源目录、恢复输出、元数据不计。
+  入库峰值 = 保存/GC 全程库内容区（扁平载荷 + pack 卷及其搬运新旧副本 + 落盘暂存 +
+            已淘汰未回收载荷）的物理字节上限，每份副本按实际/原始字节计；
+            源目录、恢复输出、library.json 与锁/GC 日志等元数据不计。
 `;
 
 function cmdInit(args: ParsedArgs): number {
   const root = resolveRoot(args);
   let hc: number | undefined;
   let ip: number | undefined;
+  let packTarget: number | undefined;
+  let storage: 'flat' | 'pack' | undefined;
   try {
     const h = flagString(args.flags, 'history-capacity');
     const p = flagString(args.flags, 'ingest-peak');
+    const pt = flagString(args.flags, 'pack-target');
     if (h !== undefined) hc = parseSize(h);
     if (p !== undefined) ip = parseSize(p);
+    if (pt !== undefined) packTarget = parseSize(pt);
+    const st = flagString(args.flags, 'storage');
+    if (st !== undefined) {
+      const norm = st.trim().toLowerCase();
+      if (norm === 'flat' || norm === 'file' || norm === 'files') storage = 'flat';
+      else if (norm === 'pack' || norm === 'packed' || norm === 'volume' || norm === 'volumes') storage = 'pack';
+      else throw new Error(`非法 --storage 值: ${st}（可选 flat|pack）`);
+    }
   } catch (err) {
     throw new SnapshotError('CONFIG_INVALID', (err as Error).message);
   }
   if (hc !== undefined && hc < 0) throw new SnapshotError('CONFIG_INVALID', 'history-capacity 不能为负');
   if (ip !== undefined && ip < 0) throw new SnapshotError('CONFIG_INVALID', 'ingest-peak 不能为负');
-  const meta = initLibrary(root, { historyCapacity: hc, ingestPeak: ip });
+  if (packTarget !== undefined && packTarget <= 0) throw new SnapshotError('CONFIG_INVALID', 'pack-target 必须为正整数字节');
+  const meta = initLibrary(root, {
+    historyCapacity: hc,
+    ingestPeak: ip,
+    storage,
+    packTargetBytes: packTarget,
+  });
   cleanMetaTempFiles(root);
   if (flagBool(args.flags, 'json')) {
     emitJson({ ok: true, root, config: meta.config, createdAt: meta.createdAt });
   } else {
     process.stdout.write(
       `\n✔ 快照库已就绪: ${root}\n  历史容量 historyCapacity = ${formatBytes(meta.config.historyCapacity)}（${meta.config.historyCapacity} B）\n` +
-        `  入库峰值 ingestPeak     = ${formatBytes(meta.config.ingestPeak)}（${meta.config.ingestPeak} B）\n`,
+        `  入库峰值 ingestPeak     = ${formatBytes(meta.config.ingestPeak)}（${meta.config.ingestPeak} B）\n` +
+        `  载荷布局 storage        = ${meta.config.storage}` +
+        (meta.config.storage === 'pack'
+          ? `（卷目标 ${formatBytes(meta.config.packTargetBytes)} / ${meta.config.packTargetBytes} B，正式载荷收敛为 blobs/packs/vol-*.pack）`
+          : '（blobs/ab/<sha256> 单文件，旧版兼容布局）') +
+        `\n`,
     );
   }
   return 0;
@@ -347,7 +408,20 @@ function cmdRestore(args: ParsedArgs, asJson: boolean): number {
 
 function cmdGc(args: ParsedArgs, asJson: boolean): number {
   const root = resolveRoot(args);
-  const report = runGc(root, { dryRun: flagBool(args.flags, 'dry-run') });
+  const fault = (flagString(args.flags, 'fault') ?? 'none') as 'none' | 'crash-mid-compact';
+  if (!['none', 'crash-mid-compact'].includes(fault)) {
+    throw new SnapshotError('BAD_ARGS', `gc 的非法 --fault 值: ${fault}（可选 crash-mid-compact）`);
+  }
+  const afterRaw = flagString(args.flags, 'fault-after-jobs');
+  const faultAfterJobs = afterRaw !== undefined ? Number(afterRaw) : undefined;
+  if (faultAfterJobs !== undefined && (!Number.isInteger(faultAfterJobs) || faultAfterJobs < 1)) {
+    throw new SnapshotError('BAD_ARGS', `--fault-after-jobs 必须是正整数: ${afterRaw}`);
+  }
+  const report = runGc(root, {
+    dryRun: flagBool(args.flags, 'dry-run'),
+    fault,
+    faultAfterJobs,
+  });
   if (asJson) emitJson(report);
   else printGcHuman(report);
   return 0;
@@ -392,9 +466,16 @@ function cmdStats(args: ParsedArgs, asJson: boolean): number {
   process.stdout.write(`  历史容量: ${formatBytes(a.historyUsed)} / ${formatBytes(a.historyCapacity)}（${pct(a.historyUsed, a.historyCapacity)}，剩余 ${formatBytes(a.historyRemaining)}）\n`);
   process.stdout.write(`  入库峰值: 内容区 ${formatBytes(a.contentTotal)} / ${formatBytes(a.ingestPeak)}（${pct(a.contentTotal, a.ingestPeak)}，剩余 ${formatBytes(a.peakRemaining)}）\n`);
   process.stdout.write(
-    `    ├ 正式载荷 ${a.blobFileCount} 份 / ${formatBytes(a.blobBytesOnDisk)}` +
-      `（可见版本引用 ${formatBytes(a.liveBlobBytes)}；租约固定 ${formatBytes(a.leasePinnedBytes)}；可回收垃圾 ${formatBytes(a.garbageBytes)} / ${a.garbageBlobCount} 份）\n`,
+    `    ├ 扁平载荷 ${a.blobFileCount} 份 / ${formatBytes(a.blobBytesOnDisk)}` +
+      `（可见引用 ${formatBytes(a.liveBlobBytes)}；租约固定 ${formatBytes(a.leasePinnedBytes)}；可回收垃圾 ${formatBytes(a.garbageBytes)} / ${a.garbageBlobCount} 份）\n`,
   );
+  if (a.packFileCount > 0 || a.packPayloadBytes > 0) {
+    process.stdout.write(
+      `    ├ pack 卷 ${a.packFileCount} 个 / 物理 ${formatBytes(a.packBytesOnDisk)}（逻辑条目 ${formatBytes(a.packPayloadBytes)}` +
+        (a.packTempBytes > 0 ? `；卷临时残留 ${formatBytes(a.packTempBytes)}` : '') +
+        '；卷内垃圾由 gc 压缩回收）\n',
+    );
+  }
   process.stdout.write(`    └ 落盘暂存 ${a.stagingFileCount} 个 / ${formatBytes(a.stagingBytes)}（计入入库峰值）\n`);
   if (meta.lastGcAt) process.stdout.write(`  上次 GC: ${meta.lastGcAt.replace('T', ' ').slice(0, 19)}\n`);
   return 0;
