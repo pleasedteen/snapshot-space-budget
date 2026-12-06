@@ -1,11 +1,13 @@
 import { createHash, randomBytes } from 'node:crypto';
 import {
   closeSync,
+  existsSync,
   mkdirSync,
   openSync,
   readdirSync,
   readSync,
   statSync,
+  writeFileSync,
   writeSync,
 } from 'node:fs';
 import { basename, dirname, relative, sep } from 'node:path';
@@ -77,6 +79,38 @@ export function sleepMs(ms: number): void {
   if (ms <= 0) return;
   const sab = new SharedArrayBuffer(4);
   Atomics.wait(new Int32Array(sab), 0, 0, ms);
+}
+
+export interface PauseOptions {
+  /** 暂停的最大毫秒数 */
+  holdMs?: number;
+  /**
+   * 屏障文件：暂停开始时在 `<barrier>.ready` 放置就绪标记，
+   * 然后等待屏障文件本身出现（测试写入该文件即放行），或 holdMs 超时后继续。
+   */
+  holdBarrier?: string;
+}
+
+/**
+ * 确定性暂停点（供并发协作测试）：先写就绪标记再等待放行，
+ * 等待方可以通过轮询 ready 文件精确等到本进程到达暂停点。
+ */
+export function pausePoint(options: PauseOptions): void {
+  const holdMs = options.holdMs ?? 0;
+  if (holdMs <= 0 && !options.holdBarrier) return;
+  if (options.holdBarrier) {
+    try {
+      writeFileSync(`${options.holdBarrier}.ready`, `ready ${new Date().toISOString()}\n`);
+    } catch {
+      /* 就绪标记写失败不阻塞主流程 */
+    }
+  }
+  const deadline = Date.now() + Math.max(holdMs, 0);
+  for (;;) {
+    if (options.holdBarrier && existsSync(options.holdBarrier)) break;
+    if (Date.now() >= deadline) break;
+    sleepMs(50);
+  }
 }
 
 /**

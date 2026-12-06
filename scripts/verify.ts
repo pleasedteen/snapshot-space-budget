@@ -149,6 +149,16 @@ async function waitFor(predicate: () => boolean, timeoutMs = 10_000, intervalMs 
   return predicate();
 }
 
+/** 等待 pausePoint 写出的就绪标记出现（目标进程已到达暂停点）。 */
+async function waitReady(barrier: string, timeoutMs = 15_000): Promise<boolean> {
+  return waitFor(() => existsSync(`${barrier}.ready`), timeoutMs);
+}
+
+/** 放行屏障：写入屏障文件，pausePoint 轮询到后即继续。 */
+function releaseBarrier(barrier: string): void {
+  writeFileSync(barrier, 'release\n');
+}
+
 // ---------------------------------------------------------------------------
 // 文件/夹具辅助
 // ---------------------------------------------------------------------------
@@ -293,7 +303,7 @@ async function main(): Promise<number> {
   mkdirSync(WORK, { recursive: true });
 
   // =========================================================================
-  section('场景 1 / 7：自带夹具 · 保存 · 列表 · 跨路径/跨版本去重 · 字节级恢复');
+  section('场景 1 / 8：自带夹具 · 保存 · 列表 · 跨路径/跨版本去重 · 字节级恢复');
   // =========================================================================
   {
     const s = join(WORK, 's1');
@@ -365,7 +375,7 @@ async function main(): Promise<number> {
   }
 
   // =========================================================================
-  section('场景 2 / 7：历史容量最小淘汰 + 入库峰值 + GC 回收未回收载荷');
+  section('场景 2 / 8：历史容量最小淘汰 + 入库峰值 + GC 回收未回收载荷');
   // =========================================================================
   {
     const s = join(WORK, 's2');
@@ -471,7 +481,7 @@ async function main(): Promise<number> {
   }
 
   // =========================================================================
-  section('场景 3 / 7：多进程并发 —— 暂停的恢复固定已淘汰版本，保存/GC 并行');
+  section('场景 3 / 8：多进程并发 —— 暂停的恢复固定已淘汰版本，保存/GC 并行');
   // =========================================================================
   {
     const s = join(WORK, 's3');
@@ -564,7 +574,7 @@ async function main(): Promise<number> {
   }
 
   // =========================================================================
-  section('场景 4 / 7：损坏内容 —— 受影响文件报告 · 目标不发布 · 自愈 · 其他版本可恢复');
+  section('场景 4 / 8：损坏内容 —— 受影响文件报告 · 目标不发布 · 自愈 · 其他版本可恢复');
   // =========================================================================
   {
     const s = join(WORK, 's4');
@@ -633,7 +643,7 @@ async function main(): Promise<number> {
   }
 
   // =========================================================================
-  section('场景 5 / 7：强制终止（kill -9）后重开只见完整提交，残留可回收、锁可接管');
+  section('场景 5 / 8：强制终止（kill -9）后重开只见完整提交，残留可回收、锁可接管');
   // =========================================================================
   {
     // ---- 5a：提交前崩溃：新版本不可见，已提升的孤儿载荷与死租约由 GC 回收 ----
@@ -708,6 +718,184 @@ async function main(): Promise<number> {
     const restoreCrashTree = runCli(['restore', '--root', lib2, '2', join(s2, 'r-crash-tree')]);
     check('重新保存的树可完整恢复', restoreCrashTree.code === 0, restoreCrashTree.stderr);
     assertTreeEqual('恢复的崩溃树与源一致', WCrash, join(s2, 'r-crash-tree'));
+  }
+
+  // =========================================================================
+  section('场景 6 / 8：save × GC 并发 —— 暂存保护 · 候选后暂停 · 先提交后回收 · 提交时点占用账');
+  // =========================================================================
+  {
+    // ---- 6a：save 卡在暂存复制；GC 列完候选后暂停；save 先提交，GC 恢复后保住复用载荷 ----
+    const s = join(WORK, 's6');
+    const lib = join(s, 'lib');
+    const dirA = join(s, 'A'); // #1（后被淘汰）：含将被并发 save 复用的 30B
+    const dirB = join(s, 'B'); // #2（后被淘汰）：无关垃圾
+    const dirC = join(s, 'C'); // #3（提交时被淘汰）
+    const dirD = join(s, 'D'); // #4 一直可见
+    const dirS = join(s, 'S-held'); // 并发保存：1 份新内容 + 1 份复用 A 的内容
+    makeTree(dirA, [['reuse.bin', 30, 610], ['keep.bin', 50, 611]]);
+    makeTree(dirB, [['u1.bin', 45, 612], ['u2.bin', 45, 613]]);
+    makeTree(dirC, [['c.bin', 80, 614]]);
+    makeTree(dirD, [['d.bin', 70, 615]]);
+    makeTree(dirS, [['new.bin', 35, 616], ['reuse.bin', 30, 610]]); // 与 A/reuse.bin 同字节
+    const reuseHash = sha256File(join(dirA, 'reuse.bin'));
+    const keepHash = sha256File(join(dirA, 'keep.bin'));
+    const u1Hash = sha256File(join(dirB, 'u1.bin'));
+    const u2Hash = sha256File(join(dirB, 'u2.bin'));
+    const cHash = sha256File(join(dirC, 'c.bin'));
+
+    runCli(['init', '--root', lib, '--history-capacity', '200', '--ingest-peak', '1000000']);
+    runJson(['save', '--root', lib, dirA, '-m', 'A']);
+    runJson(['save', '--root', lib, dirB, '-m', 'B']);
+    runJson(['save', '--root', lib, dirC, '-m', 'C']); // 淘汰 #1（A 成为垃圾 80B）
+    runJson(['save', '--root', lib, dirD, '-m', 'D']); // 淘汰 #2（B 也成为垃圾 90B）
+    let st6 = runJson(['stats', '--root', lib]).accounting;
+    check('6a 前置：可见 #3/#4，垃圾 A+B 共 170B/4 份，内容区 320B',
+      st6.garbageBytes === 170 && st6.garbageBlobCount === 4 && st6.contentTotal === 320,
+      JSON.stringify({ g: st6.garbageBytes, gn: st6.garbageBlobCount, c: st6.contentTotal }));
+
+    const saveBarrier = join(s, 'save.barrier');
+    const gcBarrier = join(s, 'gc.barrier');
+    rmSync(saveBarrier, { force: true }); rmSync(`${saveBarrier}.ready`, { force: true });
+    rmSync(gcBarrier, { force: true }); rmSync(`${gcBarrier}.ready`, { force: true });
+
+    // 启动 save：首个文件暂存复制后暂停（持有 save 租约与暂存，不持元数据锁）
+    const heldSave = startCli([
+      'save', '--root', lib, dirS, '-m', '并发保存 S',
+      '--hold-ms', '30000', '--hold-barrier', saveBarrier, '--json',
+    ]);
+    check('save 到达暂存暂停点（就绪标记出现）', await waitReady(saveBarrier));
+    const leasesWhileHeld = runJson(['leases', '--root', lib])?.leases ?? [];
+    check('暂停中的 save 租约可见、PID 存活且绑定暂存目录',
+      leasesWhileHeld.some((l: any) => l.kind === 'save' && l.pidAlive === true && typeof l.saveId === 'string'),
+      JSON.stringify(leasesWhileHeld));
+    st6 = runJson(['stats', '--root', lib]).accounting;
+    check('save 暂停期间暂存副本落盘并计入内容区（staging ≥ 35B）',
+      st6.stagingBytes >= 35 && st6.stagingFileCount >= 1 && st6.contentTotal >= 320 + 35,
+      `staging=${st6.stagingBytes}/${st6.stagingFileCount} content=${st6.contentTotal}`);
+
+    // 启动 GC：列完候选后暂停（此时 save 仍卡在暂存）
+    const heldGc = startCli([
+      'gc', '--root', lib,
+      '--hold-ms', '30000', '--hold-barrier', gcBarrier, '--json',
+    ]);
+    check('GC 到达“候选后暂停点”（就绪标记出现）', await waitReady(gcBarrier));
+    check('GC 暂停期间尚未删除任何候选载荷（4 份垃圾全在盘上）',
+      [reuseHash, keepHash, u1Hash, u2Hash].every((h) => existsSync(blobFilePath(lib, h))));
+    check('GC 暂停期间正在使用的暂存目录原样保留',
+      countFiles(join(lib, 'staging')) >= 1 && totalFileBytes(join(lib, 'staging')) >= 35);
+
+    // 放行 save：它在 GC 仍暂停时完成提升与原子提交（峰值空间足够，先提交）
+    releaseBarrier(saveBarrier);
+    const saveExit = await waitChildClose(heldSave, 20_000);
+    const saveOut = parseJsonLoose(heldSave.output());
+    check('并发 save 正常退出（code 0）并提交为 #5，#3 随本次最少最旧淘汰同时生效',
+      saveExit.code === 0 && saveOut?.ok === true && saveOut.seq === 5 &&
+        saveOut.evicted?.map((e: any) => e.seq).join() === '3',
+      `exit=${saveExit.code} out=${heldSave.output().slice(-300)}`);
+    check('本次保存复用了 A 留在盘上的 30B 载荷、新增 35B 载荷',
+      saveOut.reusedBlobs === 1 && saveOut.newBlobs === 1, JSON.stringify({ r: saveOut.reusedBlobs, n: saveOut.newBlobs }));
+
+    // 提交时点占用：GC 仍暂停，盘上字节即提交瞬间账面，报告必须与之精确相等
+    const blobsBytesAtCommit = totalFileBytes(join(lib, 'blobs'));
+    check('save 按提交时点回报内容区占用（= 当时盘上 blobs 355B，含全部待回收垃圾）',
+      saveOut.contentBytesAfter === blobsBytesAtCommit && saveOut.contentBytesAfter === 355,
+      `report=${saveOut.contentBytesAfter} disk=${blobsBytesAtCommit}`);
+    check('提交后暂存已清空；#3 载荷此刻仍在盘上（GC 候选集不含它）',
+      countFiles(join(lib, 'staging')) === 0 && existsSync(blobFilePath(lib, cHash)));
+
+    // 放行 GC：恢复后逐候选按最新根集合二次确认
+    releaseBarrier(gcBarrier);
+    const gcExit = await waitChildClose(heldGc, 20_000);
+    const gcOut = parseJsonLoose(heldGc.output());
+    check('GC 进程正常退出（code 0）', gcExit.code === 0, `exit=${gcExit.code} out=${heldGc.output().slice(-300)}`);
+    check('GC 保住本次复用的 30B 载荷（二次确认发现已被 #5 引用）',
+      existsSync(blobFilePath(lib, reuseHash)) && gcOut.keptRootedBlobs === 3,
+      JSON.stringify(gcOut));
+    check('GC 只删无关垃圾 keep/u1/u2 共 3 份 / 140B，且只报告实际删掉的字节',
+      gcOut.removedBlobs === 3 && gcOut.removedBlobBytes === 140 &&
+        !existsSync(blobFilePath(lib, keepHash)) && !existsSync(blobFilePath(lib, u1Hash)) && !existsSync(blobFilePath(lib, u2Hash)),
+      JSON.stringify(gcOut));
+    check('GC 未触碰活跃 save 的暂存（removedStagingItems=0）', gcOut.removedStagingItems === 0, JSON.stringify(gcOut));
+    st6 = runJson(['stats', '--root', lib]).accounting;
+    check('GC 后内容区 215B = 提交账 355B − 实删 140B（save 报告不被后续回收回溯改写）',
+      st6.contentTotal === 215 && saveOut.contentBytesAfter === 355, `stats=${st6.contentTotal}`);
+
+    // 候选集之外的 #3 载荷成为新垃圾，由下一次 GC 回收
+    const gcNext = runJson(['gc', '--root', lib]);
+    check('下一次 GC 回收暂停期间新产生的 #3 垃圾 1 份 / 80B',
+      gcNext.removedBlobs === 1 && gcNext.removedBlobBytes === 80 && !existsSync(blobFilePath(lib, cHash)),
+      JSON.stringify(gcNext));
+
+    // 已提交的 #5 不受任何后续 GC 影响，按原路径与字节恢复
+    const list6 = runJson(['list', '--root', lib]);
+    check('全部回收结束后 #5 仍是可见版本（已提交不会因后续回收报失败）',
+      list6.versions.some((v: any) => v.seq === 5));
+    const restore6 = runCli(['restore', '--root', lib, '5', join(s, 'restored-S')]);
+    check('恢复 #5 退出码 0', restore6.code === 0, restore6.stderr);
+    assertTreeEqual('恢复的 #5 与并发保存源树路径/字节完全一致（复用载荷完好）', dirS, join(s, 'restored-S'));
+
+    // ---- 6b：峰值空间不足则旧版本全保留；GC 实际回收后重试，恰好够时先提交成功 ----
+    const b = join(WORK, 's6b');
+    const libB = join(b, 'lib');
+    const dirL = join(b, 'L');
+    const dirU = join(b, 'U');
+    const dirW = join(b, 'W');
+    const dirBig = join(b, 'big');
+    makeTree(dirL, [['live.bin', 100, 620]]);
+    makeTree(dirU, [['u.bin', 100, 621]]);
+    makeTree(dirW, [['w.bin', 60, 622]]);
+    makeTree(dirBig, [['s.bin', 180, 623]]);
+
+    runCli(['init', '--root', libB, '--history-capacity', '1GiB', '--ingest-peak', '1GiB']);
+    runJson(['save', '--root', libB, dirL, '-m', 'L']);
+    runJson(['save', '--root', libB, dirU, '-m', 'U']);
+    runCli(['config', '--root', libB, '--history-capacity', '150']);
+    runJson(['save', '--root', libB, dirW, '-m', 'W']); // 淘汰 #1/#2：L+U 共 200B 成垃圾
+    // 准备阶段完成后：放宽历史容量（本场景只测峰值），再收紧入库峰值到 240B
+    runCli(['config', '--root', libB, '--history-capacity', '300']);
+    runCli(['config', '--root', libB, '--ingest-peak', '240']);
+    let stB = runJson(['stats', '--root', libB]).accounting;
+    check('6b 前置：内容区 260B（垃圾 200B + 可见 60B），峰值 240B',
+      stB.contentTotal === 260 && stB.garbageBytes === 200 && stB.ingestPeak === 240, JSON.stringify(stB));
+
+    const gcBarrierB = join(b, 'gc.barrier');
+    rmSync(gcBarrierB, { force: true }); rmSync(`${gcBarrierB}.ready`, { force: true });
+    const heldGcB = startCli(['gc', '--root', libB, '--hold-ms', '30000', '--hold-barrier', gcBarrierB, '--json']);
+    check('6b GC 到达候选后暂停点', await waitReady(gcBarrierB));
+
+    // GC 尚未真正删除：260 + 180 = 440 > 240，保存必须峰值失败且旧版本全保留
+    const peakFail = runJsonExpectError(['save', '--root', libB, dirBig, '-m', '峰值不足的保存'], 2, 'PEAK_EXCEEDED');
+    check('峰值失败明细 projected=440 / peak=240',
+      peakFail?.details?.projectedBytes === 440 && peakFail.details.ingestPeak === 240, JSON.stringify(peakFail?.details));
+    check('峰值失败后可见版本不变（仍只有 #3）且无暂存残留',
+      JSON.stringify(runJson(['list', '--root', libB]).versions.map((v: any) => v.seq)) === '[3]' &&
+        countFiles(join(libB, 'staging')) === 0);
+    check('峰值失败后内容区字节不变（260B）',
+      runJson(['stats', '--root', libB]).accounting.contentTotal === 260);
+
+    releaseBarrier(gcBarrierB);
+    const gcBExit = await waitChildClose(heldGcB, 20_000);
+    const gcBOut = parseJsonLoose(heldGcB.output());
+    check('6b GC 正常退出且实际回收 2 份 / 200B（只报实删字节）',
+      gcBExit.code === 0 && gcBOut.removedBlobs === 2 && gcBOut.removedBlobBytes === 200,
+      `exit=${gcBExit.code} out=${heldGcB.output().slice(-200)}`);
+    stB = runJson(['stats', '--root', libB]).accounting;
+    check('GC 后内容区降到 60B', stB.contentTotal === 60 && stB.garbageBytes === 0);
+
+    // 60 + 180 = 240 恰好等于峰值：边界放行，保存先提交成功
+    const exactSave = runJson(['save', '--root', libB, dirBig, '-m', '恰好够峰值的保存']);
+    check('峰值刚好够（60+180=240 ≤ 240）时保存提交为 #4，提交时点占用 240B',
+      exactSave?.ok === true && exactSave.seq === 4 && exactSave.contentBytesAfter === 240,
+      JSON.stringify(exactSave));
+    const gcB2 = runJson(['gc', '--root', libB]);
+    check('提交后再 GC 无可回收（0 字节），已提交版本不受影响',
+      gcB2.removedBlobs === 0 && gcB2.removedBlobBytes === 0, JSON.stringify(gcB2));
+    const listB = runJson(['list', '--root', libB]);
+    check('6b 最终可见版本为 [#3,#4]（旧版本保留 + 新版本生效）',
+      JSON.stringify(listB.versions.map((v: any) => v.seq)) === '[3,4]');
+    const restoreB = runCli(['restore', '--root', libB, '4', join(b, 'restored-big')]);
+    check('6b 恢复 #4 退出码 0 且字节一致', restoreB.code === 0, restoreB.stderr);
+    assertTreeEqual('6b 恢复内容与 big 源树一致', dirBig, join(b, 'restored-big'));
   }
 
   // =========================================================================

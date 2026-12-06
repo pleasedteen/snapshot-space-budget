@@ -100,15 +100,34 @@ export function loadMeta(root: string): LibraryMeta {
   } catch (err) {
     throw new SnapshotError('NOT_INITIALIZED', `无法读取库元数据 ${p.metaFile}: ${(err as Error).message}`);
   }
-  try {
-    const meta = JSON.parse(raw) as LibraryMeta;
-    if (meta.format !== META_FORMAT || !Array.isArray(meta.versions) || !meta.config) {
-      throw new Error('元数据结构不被支持');
+  // 并发发布窗口：个别文件系统上读操作可能与 rename 交叠而读到空/半截文件。
+  // 元数据发布是原子替换，旧文件或新文件本身始终完整，做有界重试即可拿到一致状态。
+  let parseErr: unknown = null;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    if (raw.length > 0) {
+      try {
+        const meta = JSON.parse(raw) as LibraryMeta;
+        if (meta.format === META_FORMAT && Array.isArray(meta.versions) && meta.config) {
+          return meta;
+        }
+        parseErr = new Error('元数据结构不被支持');
+      } catch (err) {
+        parseErr = err;
+      }
+    } else {
+      parseErr = new Error('元数据文件暂时为空（与并发发布交叠）');
     }
-    return meta;
-  } catch (err) {
-    throw new SnapshotError('NOT_INITIALIZED', `库元数据损坏 ${p.metaFile}: ${(err as Error).message}`);
+    sleepMs(20 * (attempt + 1));
+    if (!existsSync(p.metaFile)) {
+      throw new SnapshotError('NOT_INITIALIZED', `库元数据在读取期间消失: ${p.metaFile}`);
+    }
+    try {
+      raw = readFileSync(p.metaFile, 'utf8');
+    } catch (err) {
+      parseErr = err;
+    }
   }
+  throw new SnapshotError('NOT_INITIALIZED', `库元数据损坏 ${p.metaFile}: ${parseErr instanceof Error ? parseErr.message : String(parseErr)}`);
 }
 
 /**

@@ -9,6 +9,7 @@ import {
 import {
   copyAndHash,
   nowIso,
+  pausePoint,
   randomId,
   stagingFileName,
   toPosixRelative,
@@ -29,6 +30,14 @@ interface StagedFile {
   stagePath: string;
 }
 
+export interface RunSaveOptions {
+  message?: string;
+  fault?: FaultMode;
+  /** 测试用：首个文件完成暂存复制后的确定性暂停点（模拟“卡在暂存复制时”） */
+  holdMs?: number;
+  holdBarrier?: string;
+}
+
 /**
  * 执行一次保存。
  *
@@ -40,8 +49,11 @@ interface StagedFile {
  *    复用已有载荷前必须通过 sha256 + 字节数完整性校验，损坏则用源字节修复。
  * 4. 整个保存持有 save.lock（保存之间串行），但不持有元数据锁做文件 I/O；
  *    恢复只持有租约，因此暂停的恢复不会阻塞保存。
+ * 5. 保存租约（含 saveId 与逐文件哈希）先于暂存落盘注册：并发 GC 在任何阶段
+ *    都会把暂存目录与暂存哈希视为根，GC 列完候选后的暂停窗口内本保存仍可提交；
+ *    提交内容区占用按“提交时点”在元数据事务内扫描，之后的 GC 回收不会改写本次结果。
  */
-export function runSave(root: string, sourceDir: string, options: { message?: string; fault?: FaultMode } = {}): SaveReport {
+export function runSave(root: string, sourceDir: string, options: RunSaveOptions = {}): SaveReport {
   const p = resolvePaths(root);
   const meta0 = loadMeta(root); // 未初始化会抛 NOT_INITIALIZED
   const cfg = meta0.config;
@@ -124,6 +136,12 @@ export function runSave(root: string, sourceDir: string, options: { message?: st
         // 若信号被拦截则不应继续
         throw new Error('fault injection did not terminate');
       }
+
+      // 确定性暂停点：首个文件已完成暂存复制、租约已固定其哈希。
+      // 此期间不持有元数据锁，并发 GC 可以列候选/回收无关垃圾，但必须保住本暂存。
+      if (i === 0) {
+        pausePoint({ holdMs: options.holdMs, holdBarrier: options.holdBarrier });
+      }
     }
 
     // 4) 历史容量规划（此时尚未提升任何新载荷，失败只需清理暂存）
@@ -205,13 +223,17 @@ export function runSave(root: string, sourceDir: string, options: { message?: st
       // 保存租约随提交完成而撤销（新载荷已被可见版本引用）
       meta.leases = meta.leases.filter((l) => l.id !== leaseId);
 
-      return { version, evicted: finalPlan.evict, dedupAfter: finalPlan.dedupAfter };
+      // 提交时点的内容区占用：在本次元数据事务内、发布前扫描物理内容区。
+      // 这是本次提交“原子生效瞬间”的账面值；提交之后再发生的 GC 回收
+      // 属于后续事件，不能回溯改写本次保存的结果。
+      const contentBytesAtCommit = scanContent(root).contentTotal;
+
+      return { version, evicted: finalPlan.evict, dedupAfter: finalPlan.dedupAfter, contentBytesAtCommit };
     });
 
     // 7) 清理本保存暂存目录（正常情况下文件已全部移走/删除）
     rmSync(stagingDir, { recursive: true, force: true });
 
-    const afterScan = scanContent(root);
     return {
       ok: true,
       seq: committed.version.seq,
@@ -223,7 +245,7 @@ export function runSave(root: string, sourceDir: string, options: { message?: st
       dedupBytesAfter: committed.dedupAfter,
       historyCapacity: cfg.historyCapacity,
       ingestPeak: cfg.ingestPeak,
-      contentBytesAfter: afterScan.contentTotal,
+      contentBytesAfter: committed.contentBytesAtCommit,
       evicted: committed.evicted.map((v) => ({ seq: v.seq, id: v.id, message: v.message })),
       reusedBlobs,
       newBlobs,

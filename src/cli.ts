@@ -206,14 +206,17 @@ const HELP = `
 命令:
   init [root] [--history-capacity <字节|大小>] [--ingest-peak <字节|大小>]
       初始化快照库。容量示例: 500000、20KB、5MiB（K/M/G 按 1024 进制）
-  save <源目录> [-m <说明>] [--fault <crash-mid-stage|crash-before-commit>] [--json]
+  save <源目录> [-m <说明>] [--fault <crash-mid-stage|crash-before-commit>]
+       [--hold-ms <毫秒> --hold-barrier <文件>] [--json]
       把源目录中的普通文件按相对路径保存为一个新版本；相同内容跨路径/跨版本共享一份载荷
+      （hold 选项用于并发测试：首个文件暂存复制后暂停，期间不持有元数据锁）
   list | ls [--json]
       列出当前可见的已提交版本（已被历史容量淘汰的版本不在其中）
   restore <版本> <新目标目录> [--hold-ms <毫秒>] [--hold-barrier <文件>] [--json]
       按原相对路径与字节把指定版本恢复到新目录；版本可用 latest、序号(如 1 或 v1)或 ID 前缀
-  gc [--dry-run] [--json]
+  gc [--dry-run] [--hold-ms <毫秒>] [--hold-barrier <文件>] [--json]
       回收不再被可见版本或进行中保存/恢复租约使用的载荷与残留暂存
+      （hold 选项用于并发测试：列完候选后、删除前暂停，恢复后逐候选按最新根集合二次确认）
   leases [--json]
       查看当前跨进程租约（暂停的恢复、进行中的保存）
   stats [--json]
@@ -266,13 +269,25 @@ function cmdSave(args: ParsedArgs, asJson: boolean): number {
   if (!['none', 'crash-mid-stage', 'crash-before-commit'].includes(fault)) {
     throw new SnapshotError('BAD_ARGS', `非法 --fault 值: ${fault}`);
   }
+  const holdMsRaw = flagString(args.flags, 'hold-ms');
+  const holdMs = holdMsRaw !== undefined ? parseHoldMs(holdMsRaw) : undefined;
   const report = runSave(root, resolve(source), {
     message: flagString(args.flags, 'message'),
     fault,
+    holdMs,
+    holdBarrier: flagString(args.flags, 'hold-barrier'),
   });
   if (asJson) emitJson(report);
   else printSaveHuman(report);
   return 0;
+}
+
+function parseHoldMs(raw: string): number {
+  const ms = Number(raw);
+  if (!Number.isFinite(ms) || ms < 0) {
+    throw new SnapshotError('BAD_ARGS', `--hold-ms 必须是非负毫秒数: ${raw}`);
+  }
+  return ms;
 }
 
 function cmdList(args: ParsedArgs, asJson: boolean): number {
@@ -347,7 +362,13 @@ function cmdRestore(args: ParsedArgs, asJson: boolean): number {
 
 function cmdGc(args: ParsedArgs, asJson: boolean): number {
   const root = resolveRoot(args);
-  const report = runGc(root, { dryRun: flagBool(args.flags, 'dry-run') });
+  const holdMsRaw = flagString(args.flags, 'hold-ms');
+  const holdMs = holdMsRaw !== undefined ? parseHoldMs(holdMsRaw) : undefined;
+  const report = runGc(root, {
+    dryRun: flagBool(args.flags, 'dry-run'),
+    holdMs,
+    holdBarrier: flagString(args.flags, 'hold-barrier'),
+  });
   if (asJson) emitJson(report);
   else printGcHuman(report);
   return 0;

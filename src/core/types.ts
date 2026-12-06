@@ -110,7 +110,7 @@ export interface SaveReport {
   dedupBytesAfter: number;
   historyCapacity: number;
   ingestPeak: number;
-  /** 提交后内容区物理字节（blobs + staging，每份副本按原始字节计） */
+  /** 提交时点内容区物理字节（在提交元数据事务内扫描；提交之后的 GC 不回溯改写） */
   contentBytesAfter: number;
   /** 本次因历史容量淘汰的版本（最旧前缀，数量最小） */
   evicted: Array<Pick<VersionRecord, 'seq' | 'id' | 'message'>>;

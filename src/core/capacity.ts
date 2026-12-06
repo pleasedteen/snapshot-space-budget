@@ -67,10 +67,24 @@ export function scanContent(root: string): ContentScan {
     for (const shard of readdirSync(p.blobsDir, { withFileTypes: true })) {
       if (!shard.isDirectory() || !/^[0-9a-f]{2}$/.test(shard.name)) continue;
       const shardDir = join(p.blobsDir, shard.name);
-      for (const ent of readdirSync(shardDir, { withFileTypes: true })) {
+      let entries: import('node:fs').Dirent[];
+      try {
+        entries = readdirSync(shardDir, { withFileTypes: true });
+      } catch {
+        // 分片目录可能正被并发 GC 清理
+        continue;
+      }
+      for (const ent of entries) {
         if (!ent.isFile() || !/^[0-9a-f]{64}$/.test(ent.name)) continue;
         const full = join(shardDir, ent.name);
-        const size = statSync(full).size;
+        let size: number;
+        try {
+          size = statSync(full).size;
+        } catch (err) {
+          // 并发 GC 可能在枚举与 stat 之间删掉该文件：按已消失处理
+          if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue;
+          throw err;
+        }
         blobs.push({ hash: ent.name, size, path: full });
         blobBytes += size;
       }
@@ -81,7 +95,13 @@ export function scanContent(root: string): ContentScan {
   let stagingBytes = 0;
   if (existsDir(p.stagingDir)) {
     for (const f of walkRegularFiles(p.stagingDir)) {
-      const size = statSync(f).size;
+      let size: number;
+      try {
+        size = statSync(f).size;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue;
+        throw err;
+      }
       const rel = f.slice(p.stagingDir.length + 1);
       const firstSep = rel.indexOf('/');
       const saveId = firstSep > 0 ? rel.slice(0, firstSep) : undefined;
