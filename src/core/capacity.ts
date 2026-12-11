@@ -16,6 +16,17 @@ export function visibleBlobMap(meta: LibraryMeta): Map<string, number> {
   return map;
 }
 
+/**
+ * 灾备归档版本引用的哈希集合。
+ * 归档版本已不可见，但其载荷由 backup recover 物化保留、必须仍可被 restore --archived
+ * 取回，因此 GC 要把它们当作根；入库峰值口径下它们本就属于 blobs/ 物理副本。
+ */
+export function archivedBlobSet(meta: LibraryMeta): Set<string> {
+  const set = new Set<string>();
+  for (const v of meta.archived ?? []) for (const f of v.files) set.add(f.hash);
+  return set;
+}
+
 /** 历史容量口径：所有可见版本去重后的内容字节。 */
 export function historyDedupBytes(meta: LibraryMeta): number {
   let total = 0;

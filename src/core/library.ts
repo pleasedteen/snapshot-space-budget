@@ -25,9 +25,13 @@ export interface LibraryPaths {
   saveLock: string;
   blobsDir: string;
   stagingDir: string;
+  /** 待发箱目录：已提交但尚未送到离线备份盘的保存记录 */
+  outboxDir: string;
 }
 
 export const META_FORMAT = 1;
+/** 待发箱/备份帧载荷的格式版本 */
+export const BACKUP_FORMAT = 1;
 const DEFAULT_HISTORY_CAPACITY = 100 * 1024 * 1024; // 100 MiB
 const DEFAULT_INGEST_PEAK = 200 * 1024 * 1024; // 200 MiB
 
@@ -40,6 +44,7 @@ export function resolvePaths(root: string): LibraryPaths {
     saveLock: join(root, 'locks', 'save.lock'),
     blobsDir: join(root, 'blobs'),
     stagingDir: join(root, 'staging'),
+    outboxDir: join(root, 'outbox'),
   };
 }
 
@@ -60,6 +65,7 @@ export function initLibrary(root: string, config?: { historyCapacity?: number; i
   mkdirSync(p.locksDir, { recursive: true });
   mkdirSync(p.blobsDir, { recursive: true });
   mkdirSync(p.stagingDir, { recursive: true });
+  mkdirSync(p.outboxDir, { recursive: true });
 
   if (existsSync(p.metaFile)) {
     const meta = loadMeta(root);
@@ -71,6 +77,7 @@ export function initLibrary(root: string, config?: { historyCapacity?: number; i
 
   const meta: LibraryMeta = {
     format: META_FORMAT,
+    libraryId: `lib-${randomId()}`,
     createdAt: new Date().toISOString(),
     config: {
       historyCapacity: config?.historyCapacity ?? DEFAULT_HISTORY_CAPACITY,
@@ -104,6 +111,11 @@ export function loadMeta(root: string): LibraryMeta {
     const meta = JSON.parse(raw) as LibraryMeta;
     if (meta.format !== META_FORMAT || !Array.isArray(meta.versions) || !meta.config) {
       throw new Error('元数据结构不被支持');
+    }
+    // 灾备功能上线前创建的旧库补一个稳定库 ID（随库生命周期不变）
+    if (!meta.libraryId) {
+      meta.libraryId = `lib-${randomId()}`;
+      writeMetaAtomic(root, meta);
     }
     return meta;
   } catch (err) {
@@ -248,4 +260,12 @@ export function cleanMetaTempFiles(root: string): number {
     }
   }
   return removed;
+}
+
+/** 取主库稳定 ID；旧库经 loadMeta 已自动补齐，缺失属于元数据损坏。 */
+export function requireLibraryId(meta: LibraryMeta): string {
+  if (!meta.libraryId) {
+    throw new SnapshotError('NOT_INITIALIZED', '库元数据缺少 libraryId，请重新打开库以自动补齐。');
+  }
+  return meta.libraryId;
 }

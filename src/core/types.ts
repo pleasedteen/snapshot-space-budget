@@ -74,9 +74,24 @@ export interface LibraryConfig {
   ingestPeak: number;
 }
 
+/**
+ * 离线灾备登记信息（保存在主库元数据中）。
+ * 备份盘本身是只追加的内容寻址存储 + 帧式日志，路径可随时离线。
+ */
+export interface BackupRef {
+  /** 备份盘根目录（绝对路径） */
+  path: string;
+  /** 备份所属主库 ID（防止把 A 库的待发箱送到 B 库的备份盘） */
+  libraryId: string;
+  /** 基线创建时间 */
+  createdAt: string;
+}
+
 /** library.json 的根结构。 */
 export interface LibraryMeta {
   format: number;
+  /** 主库稳定唯一 ID（随库的整个生命周期不变，用于备份配对） */
+  libraryId?: string;
   createdAt: string;
   config: LibraryConfig;
   nextSeq: number;
@@ -86,6 +101,14 @@ export interface LibraryMeta {
   evictions: EvictionRecord[];
   /** 活跃租约 */
   leases: Lease[];
+  /**
+   * 归档版本清单：曾经完整保存、当前已不可见，但其载荷仍保留在本库 blobs/ 中。
+   * 仅由 backup recover 物化（对应备份保存点的 archived），使“后来被淘汰的版本”
+   * 仍可通过 restore --archived 按原路径、原字节取回。普通运行的库该字段缺省。
+   */
+  archived?: VersionRecord[];
+  /** 已登记的离线备份盘（最多一个；未配置灾备时为 undefined） */
+  backup?: BackupRef;
   lastGcAt?: string;
   lastGc?: GcReport;
 }
@@ -157,6 +180,140 @@ export interface CheckReport {
   corrupt: Array<{ kind: 'blob' | 'reference'; location: string; hash?: string; detail: string }>;
 }
 
+// ---------------------------------------------------------------------------
+// 离线灾备数据模型
+// ---------------------------------------------------------------------------
+
+/**
+ * 一次完整保存对应的待发记录（主库 outbox/<seq>.json）。
+ * 在元数据提交之前原子写入：只要库中能看到该版本，待发箱里就必有其记录，
+ * 因此尚未送到备份盘的载荷会被 GC 当作根保留，不会被提前回收。
+ */
+export interface OutboxEntry {
+  format: number;
+  libraryId: string;
+  kind: 'save';
+  /** 本次提交分配的版本序号 */
+  seq: number;
+  version: VersionRecord;
+  /** 提交后全部可见版本（完整清单，使任一次保存点都能独立重建列表） */
+  visibleAfter: VersionRecord[];
+  /** 本次被淘汰版本的完整记录（即使之后再也不可见，也能从备份恢复） */
+  evicted: VersionRecord[];
+  /** 本次淘汰审计条目 */
+  evictions: EvictionRecord[];
+  /** 提交后的下一个序号（恢复出的库据此继续编号入库） */
+  nextSeqAfter: number;
+  /** 提交时的容量配置快照 */
+  config: LibraryConfig;
+  createdAt: string;
+}
+
+/** 备份盘 journal.log 中的基线帧载荷。 */
+export interface BackupBaselinePayload {
+  format: number;
+  frame: 'baseline';
+  libraryId: string;
+  createdAt: string;
+  config: LibraryConfig;
+  nextSeq: number;
+  versions: VersionRecord[];
+  evictions: EvictionRecord[];
+}
+
+/** 备份盘 journal.log 中的保存帧载荷（与待发记录同构）。 */
+export interface BackupSavePayload extends Omit<OutboxEntry, 'format' | 'kind'> {
+  frame: 'save';
+}
+
+/** 从备份盘回放日志得到的某个完整保存点的快照。 */
+export interface BackupPoint {
+  /** 该点的类型：基线或第 N 次保存 */
+  kind: 'baseline' | 'save';
+  /** 保存点对应的最新版本序号（基线为基线时 nextSeq-1） */
+  seq: number;
+  config: LibraryConfig;
+  /** 该保存点时刻的可见版本列表 */
+  versions: VersionRecord[];
+  /** 截至该保存点、曾经完整保存过但已被淘汰的全部版本（其素材仍可恢复） */
+  archived: VersionRecord[];
+  evictions: EvictionRecord[];
+  nextSeq: number;
+  createdAt: string;
+}
+
+/** backup init 报告。 */
+export interface BackupInitReport {
+  ok: true;
+  backupRoot: string;
+  libraryId: string;
+  baselineAt: string;
+  baselineVersions: number;
+  blobsCopied: number;
+  blobBytesCopied: number;
+  journalFrames: number;
+}
+
+/** backup sync 报告。 */
+export interface BackupSyncReport {
+  ok: true;
+  backupRoot: string;
+  online: boolean;
+  /** 本次送出的保存帧数（完整保存次数） */
+  framesShipped: number;
+  /** 本次新复制到备份盘的载荷数（去重后） */
+  blobsCopied: number;
+  /** 本次新复制到备份盘的载荷字节（题目 2MiB 约束的计量口径） */
+  blobBytesShipped: number;
+  /** 追加的日志帧字节 */
+  journalBytesAppended: number;
+  /** 检测并截断的盘尾半次保存帧数 */
+  tornFramesTruncated: number;
+  /** 同步后仍积压在待发箱的保存次数（盘离线时 >0） */
+  pendingOutbox: number;
+  /** 备份盘上当前完整保存点序号（0 表示只有基线） */
+  lastCompleteSeq: number;
+}
+
+/** backup status 报告。 */
+export interface BackupStatusReport {
+  ok: true;
+  configured: boolean;
+  backupRoot?: string;
+  libraryId?: string;
+  online: boolean;
+  outboxPending: number;
+  backupFrames?: number;
+  lastCompleteSeq?: number;
+  blobCount?: number;
+  blobBytes?: number;
+  tornFrames?: number;
+}
+
+/** backup recover 报告。 */
+export interface BackupRecoverReport {
+  ok: true;
+  targetRoot: string;
+  libraryId: string;
+  /** 实际恢复到的保存点类型与序号 */
+  point: { kind: 'baseline' | 'save'; seq: number };
+  /** 恢复点时刻的可见版本数 */
+  versions: number;
+  /** 恢复点时刻已被淘汰、但素材仍随备份保留的版本数 */
+  archivedVersions: number;
+  nextSeq: number;
+  filesRestored: number;
+  bytesRestored: number;
+  tornFramesIgnored: number;
+  /**
+   * 是否与原备份盘脱钩。恢复到“非最后保存点”（时间点恢复）时为 true：
+   * 该分支继续保存会产生与盘上后续帧同序号的新帧，不能再往同一盘尾追加，
+   * 因此恢复库不登记备份盘；需要灾备时应对新盘重新 backup init。
+   * 恢复到最后一次完整保存（默认）时为 false，可直接接续追加。
+   */
+  backupDetached: boolean;
+}
+
 /** 带稳定错误码的业务异常，CLI 据此选择退出码。 */
 export class SnapshotError extends Error {
   constructor(
@@ -171,7 +328,11 @@ export class SnapshotError extends Error {
       | 'TARGET_EXISTS'
       | 'CORRUPT_CONTENT'
       | 'LOCK_TIMEOUT'
-      | 'CONFIG_INVALID',
+      | 'CONFIG_INVALID'
+      | 'BACKUP_OFFLINE'
+      | 'BACKUP_MISMATCH'
+      | 'BACKUP_CORRUPT'
+      | 'BACKUP_NOT_CONFIGURED',
     message: string,
     public readonly details?: unknown,
   ) {

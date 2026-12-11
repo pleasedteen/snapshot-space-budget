@@ -5,6 +5,7 @@ import {
   loadMeta,
   resolvePaths,
   withMetaLock,
+  requireLibraryId,
 } from './library.js';
 import {
   copyAndHash,
@@ -16,6 +17,7 @@ import {
 } from './fs-util.js';
 import { planEviction, scanContent } from './capacity.js';
 import { verifyBlob } from './integrity.js';
+import { writeOutboxEntry } from './outbox.js';
 import { SnapshotError } from './types.js';
 import type {
   FileEntry,
@@ -179,28 +181,52 @@ export function runSave(root: string, sourceDir: string, options: { message?: st
       }
 
       const seq = meta.nextSeq;
+      const createdAt = nowIso();
       const version: VersionRecord = {
         seq,
         id: `ver-${randomId()}`,
         message,
-        createdAt: nowIso(),
+        createdAt,
         files: staged.map((s) => s.entry),
       };
 
       const victimSeqs = new Set(finalPlan.evict.map((v) => v.seq));
-      for (const victim of finalPlan.evict) {
-        meta.evictions.push({
-          seq: victim.seq,
-          versionId: victim.id,
-          message: victim.message,
-          evictedAt: nowIso(),
-          reason: 'history-capacity',
+      // 保留被淘汰版本的完整记录：备份盘要能恢复“本班任一次完整保存”，
+      // 即使该版本之后已被淘汰，其清单也必须随保存帧离开主库。
+      const evictedRecords = finalPlan.evict.map((v) => ({ ...v }));
+      const newEvictionLogs = finalPlan.evict.map((victim) => ({
+        seq: victim.seq,
+        versionId: victim.id,
+        message: victim.message,
+        evictedAt: createdAt,
+        reason: 'history-capacity' as const,
+      }));
+
+      const visibleAfter = [...meta.versions.filter((v) => !victimSeqs.has(v.seq)), version].map((v) => ({ ...v }));
+      const nextSeqAfter = seq + 1;
+
+      // 仅在已登记离线备份盘时才写待发记录：
+      // 待发记录先于元数据发布原子落盘，只要本次提交对外可见，outbox 中就必有其记录，
+      // 未送走前 GC 不得删除相关载荷。未配置灾备的库行为与原来完全一致（outbox 为空）。
+      if (meta.backup) {
+        writeOutboxEntry(root, {
+          libraryId: requireLibraryId(meta),
+          seq,
+          version,
+          visibleAfter,
+          evicted: evictedRecords,
+          evictions: newEvictionLogs,
+          nextSeqAfter,
+          config: { ...meta.config },
+          createdAt,
         });
       }
+
+      for (const log of newEvictionLogs) meta.evictions.push(log);
       // 淘汰与新版本同时出现在这一次原子写中
       meta.versions = meta.versions.filter((v) => !victimSeqs.has(v.seq));
       meta.versions.push(version);
-      meta.nextSeq = seq + 1;
+      meta.nextSeq = nextSeqAfter;
 
       // 保存租约随提交完成而撤销（新载荷已被可见版本引用）
       meta.leases = meta.leases.filter((l) => l.id !== leaseId);
@@ -231,6 +257,8 @@ export function runSave(root: string, sourceDir: string, options: { message?: st
     };
   } catch (err) {
     // 失败清理：删除本保存暂存；撤销租约。版本状态从未被修改。
+    // 若待发记录已写而元数据未发布（极小窗口内崩溃/抛错），它会成为孤儿记录，
+    // 由下一次 backup sync 的对账（reconcileOutbox）按 library.json 核对后丢弃。
     try {
       rmSync(stagingDir, { recursive: true, force: true });
     } catch {

@@ -16,11 +16,25 @@ import { runSave } from './core/save.js';
 import { runRestore } from './core/restore.js';
 import { runGc } from './core/gc.js';
 import { runCheck } from './core/check.js';
+import {
+  runBackupInit,
+  runBackupSync,
+  runBackupStatus,
+  runBackupRecover,
+} from './core/backup.js';
 import { accounting, historyDedupBytes } from './core/capacity.js';
 import { describeLeases } from './core/leases.js';
 import { formatBytes, parseSize } from './core/fs-util.js';
 import { SnapshotError } from './core/types.js';
-import type { FaultMode, GcReport, SaveReport } from './core/types.js';
+import type {
+  BackupInitReport,
+  BackupRecoverReport,
+  BackupStatusReport,
+  BackupSyncReport,
+  FaultMode,
+  GcReport,
+  SaveReport,
+} from './core/types.js';
 
 // ---------------------------------------------------------------------------
 // 参数解析
@@ -34,9 +48,9 @@ interface ParsedArgs {
 
 const VALUE_FLAGS = new Set([
   'root', 'r', 'message', 'm', 'history-capacity', 'ingest-peak',
-  'hold-ms', 'hold-barrier', 'fault',
+  'hold-ms', 'hold-barrier', 'fault', 'at-seq',
 ]);
-const BOOL_FLAGS = new Set(['json', 'dry-run', 'help', 'h', 'force']);
+const BOOL_FLAGS = new Set(['json', 'dry-run', 'help', 'h', 'force', 'archived']);
 const FLAG_ALIAS: Record<string, string> = { r: 'root', m: 'message', h: 'help' };
 
 function parseArgs(argv: string[]): ParsedArgs {
@@ -150,6 +164,11 @@ function exitCodeFor(code: SnapshotError['code']): number {
       return 6;
     case 'CONFIG_INVALID':
       return 7;
+    case 'BACKUP_OFFLINE':
+    case 'BACKUP_MISMATCH':
+    case 'BACKUP_CORRUPT':
+    case 'BACKUP_NOT_CONFIGURED':
+      return 8;
     default:
       return 1;
   }
@@ -210,8 +229,9 @@ const HELP = `
       把源目录中的普通文件按相对路径保存为一个新版本；相同内容跨路径/跨版本共享一份载荷
   list | ls [--json]
       列出当前可见的已提交版本（已被历史容量淘汰的版本不在其中）
-  restore <版本> <新目标目录> [--hold-ms <毫秒>] [--hold-barrier <文件>] [--json]
-      按原相对路径与字节把指定版本恢复到新目录；版本可用 latest、序号(如 1 或 v1)或 ID 前缀
+  restore <版本> <新目标目录> [--hold-ms <毫秒>] [--hold-barrier <文件>] [--archived] [--json]
+      按原相对路径与字节把指定版本恢复到新目录；版本可用 latest、序号(如 1 或 v1)或 ID 前缀；
+      --archived 仅用于灾备恢复库，从归档清单取回已淘汰但素材仍在的版本
   gc [--dry-run] [--json]
       回收不再被可见版本或进行中保存/恢复租约使用的载荷与残留暂存
   leases [--json]
@@ -222,13 +242,22 @@ const HELP = `
       校验全部载荷与可见引用的 sha256/大小完整性
   config [--history-capacity <大小>] [--ingest-peak <大小>]
       查看或修改容量配置（只影响后续保存的淘汰与峰值判定）
+  backup init <备份盘目录>
+      班前灾备：把当前全部载荷与版本基线复制到（可离线的）备份盘，并在主库登记
+  backup sync [--fault torn-journal]
+      接回备份盘后把本班积压的完整保存按序只追加到盘尾；盘离线时安全空转
+  backup status
+      查看备份盘在线状态、待发箱积压数、盘上完整保存点与载荷体量
+  backup recover <备份盘目录> <新库目录> [--at-seq <序号>]
+      原库丢失后从备份盘重建；默认恢复到最后一次完整保存，可指定本班任一次保存点
   help
       显示本帮助
 
-容量语义:
-  历史容量 = 所有可见版本去重内容字节；超限时从最旧版本起淘汰最少的版本。
-  入库峰值 = 保存全程库内容区（正式载荷 + 落盘暂存 + 已淘汰未回收载荷）的物理字节上限，
-            每份副本按原始字节计；源目录、恢复输出、元数据不计。
+离线灾备语义:
+  备份盘 = 内容寻址载荷（只增不删）+ 只追加帧日志（基线帧 + 完整保存帧）。
+  每次保存先在主库 outbox 落待发记录再提交元数据；盘离线时保存/GC 照常，
+  未送走的载荷被 GC 视为根保留；sync 只复制新增量并在盘尾追加，
+  接收中断留下的半次保存会在下次 sync 时截断，恢复默认回到上一次完整保存。
 `;
 
 function cmdInit(args: ParsedArgs): number {
@@ -333,6 +362,7 @@ function cmdRestore(args: ParsedArgs, asJson: boolean): number {
   const report = runRestore(root, selector, target, {
     holdMs,
     holdBarrier: flagString(args.flags, 'hold-barrier'),
+    archived: flagBool(args.flags, 'archived'),
   });
   if (asJson) emitJson(report);
   else {
@@ -440,6 +470,131 @@ function cmdConfig(args: ParsedArgs, asJson: boolean): number {
 }
 
 // ---------------------------------------------------------------------------
+// 离线灾备命令
+// ---------------------------------------------------------------------------
+
+function printBackupInitHuman(r: BackupInitReport): void {
+  process.stdout.write(
+    [
+      `\n🧷 灾备基线已建立: ${r.backupRoot}`,
+      `  库 ID: ${r.libraryId}`,
+      `  基线时间: ${r.baselineAt}`,
+      `  基线版本: ${r.baselineVersions} 个；复制载荷 ${r.blobsCopied} 份 / ${formatBytes(r.blobBytesCopied)}`,
+      `  日志: 写入 1 个基线帧（此后只允许盘尾追加）`,
+      '',
+    ].join('\n'),
+  );
+}
+
+function printBackupSyncHuman(r: BackupSyncReport): void {
+  if (!r.online) {
+    process.stdout.write(
+      `\n⏏ 备份盘离线（${r.backupRoot}），本次不同步；主库保存与回收照常，` +
+        `待发箱积压 ${r.pendingOutbox} 次保存，接回后执行 backup sync 即可补送。\n`,
+    );
+    return;
+  }
+  process.stdout.write(
+    [
+      `\n🔄 备份盘已接回并完成只追加同步: ${r.backupRoot}`,
+      `  送出完整保存帧: ${r.framesShipped} 个（盘尾追加日志 ${formatBytes(r.journalBytesAppended)}）`,
+      `  新增载荷: ${r.blobsCopied} 份 / ${formatBytes(r.blobBytesShipped)}（内容寻址去重后）`,
+      `  截断盘尾半次保存: ${r.tornFramesTruncated} 个`,
+      `  盘上最后完整保存点: #${r.lastCompleteSeq}；待发箱剩余 ${r.pendingOutbox} 条`,
+      '',
+    ].join('\n'),
+  );
+}
+
+function printBackupStatusHuman(r: BackupStatusReport): void {
+  process.stdout.write(`\n🗄  离线灾备状态\n`);
+  if (!r.configured) {
+    process.stdout.write('  尚未配置备份盘（先运行 backup init <备份盘目录>）。\n');
+    process.stdout.write(`  主库待发箱积压: ${r.outboxPending} 条\n`);
+    return;
+  }
+  process.stdout.write(`  备份盘: ${r.backupRoot}\n  库 ID: ${r.libraryId}\n  在线: ${r.online ? '是' : '否（离线中，保存/回收不受影响）'}\n`);
+  process.stdout.write(`  主库待发箱积压: ${r.outboxPending} 次保存\n`);
+  if (r.online) {
+    process.stdout.write(
+      `  盘上日志帧: ${r.backupFrames} 个；最后完整保存点: #${r.lastCompleteSeq}；` +
+        `盘尾半次保存: ${r.tornFrames} 个\n`,
+    );
+    process.stdout.write(`  盘上载荷: ${r.blobCount} 份 / ${formatBytes(r.blobBytes ?? 0)}\n`);
+  }
+}
+
+function printBackupRecoverHuman(r: BackupRecoverReport): void {
+  process.stdout.write(
+    [
+      `\n🛟 已从备份盘恢复出库: ${r.targetRoot}`,
+      `  恢复点: ${r.point.kind === 'baseline' ? '班前基线' : `本班第 ${r.point.seq} 次完整保存`}`,
+      `  可见版本: ${r.versions} 个；随备份保留的已淘汰版本: ${r.archivedVersions} 个`,
+      `  物化载荷 ${r.filesRestored} 份 / ${formatBytes(r.bytesRestored)}（含已淘汰版本素材，仍可按备份点取回）`,
+      `  忽略盘尾半次保存: ${r.tornFramesIgnored} 个`,
+      `  下一次保存将从序号 #${r.nextSeq} 继续编号入库；库 ID 保持 ${r.libraryId}`,
+      r.backupDetached
+        ? '  该恢复点早于最后完整保存：已与原备份盘脱钩，继续入库不会污染原盘；如需灾备请对新盘 backup init。'
+        : '  已接续原备份盘，后续保存可继续往盘尾追加。',
+      '',
+    ].join('\n'),
+  );
+}
+
+function cmdBackup(args: ParsedArgs, asJson: boolean): number {
+  const root = resolveRoot(args);
+  const sub = args.positionals[0];
+  const rest = args.positionals.slice(1);
+  switch (sub) {
+    case 'init': {
+      const backupRoot = rest[0];
+      if (!backupRoot) throw new SnapshotError('BAD_ARGS', 'backup init 需要备份盘目录: backup init <备份盘目录>');
+      const report = runBackupInit(root, resolve(backupRoot));
+      if (asJson) emitJson(report);
+      else printBackupInitHuman(report);
+      return 0;
+    }
+    case 'sync': {
+      const fault = flagString(args.flags, 'fault');
+      if (fault !== undefined && fault !== 'torn-journal') {
+        throw new SnapshotError('BAD_ARGS', `backup sync 的 --fault 仅支持 torn-journal，实际: ${fault}`);
+      }
+      const report = runBackupSync(root, { faultTornJournal: fault === 'torn-journal' });
+      if (asJson) emitJson(report);
+      else printBackupSyncHuman(report);
+      return 0;
+    }
+    case 'status': {
+      const report = runBackupStatus(root);
+      if (asJson) emitJson(report);
+      else printBackupStatusHuman(report);
+      return 0;
+    }
+    case 'recover': {
+      const backupRoot = rest[0];
+      const targetRoot = rest[1];
+      if (!backupRoot || !targetRoot) {
+        throw new SnapshotError('BAD_ARGS', 'backup recover 需要两个参数: backup recover <备份盘目录> <新库目录>');
+      }
+      const atSeqRaw = flagString(args.flags, 'at-seq');
+      let atSeq: number | undefined;
+      if (atSeqRaw !== undefined) {
+        if (!/^\d+$/.test(atSeqRaw.trim())) {
+          throw new SnapshotError('BAD_ARGS', `--at-seq 必须是非负整数序号: ${atSeqRaw}`);
+        }
+        atSeq = Number(atSeqRaw);
+      }
+      const report = runBackupRecover(resolve(backupRoot), resolve(targetRoot), { atSeq });
+      if (asJson) emitJson(report);
+      else printBackupRecoverHuman(report);
+      return 0;
+    }
+    default:
+      throw new SnapshotError('BAD_ARGS', `未知 backup 子命令: ${sub ?? '（缺省）'}，可用 init|sync|status|recover`);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // 入口
 // ---------------------------------------------------------------------------
 
@@ -478,6 +633,8 @@ function main(argv: string[]): number {
         return cmdCheck(args, asJson);
       case 'config':
         return cmdConfig(args, asJson);
+      case 'backup':
+        return cmdBackup(args, asJson);
       default:
         process.stderr.write(`未知命令: ${args.command}\n运行 ` + `npx tsx src/cli.ts help 查看用法。\n`);
         return 4;

@@ -30,19 +30,38 @@ export function resolveVersion(versions: VersionRecord[], selector: string): Ver
   );
 }
 
+/** 从灾备恢复库的归档清单中按序号 / ID 前缀选择一个已淘汰版本。 */
+export function resolveArchivedVersion(archived: VersionRecord[], selector: string): VersionRecord {
+  const sel = selector.trim();
+  const numMatch = /^v?(\d+)$/i.exec(sel);
+  if (numMatch) {
+    const v = archived.find((x) => x.seq === Number(numMatch[1]));
+    if (v) return v;
+  }
+  const byId = archived.find((v) => v.id === sel || v.id.startsWith(sel));
+  if (byId) return byId;
+  const list = archived.map((v) => `#${v.seq}（${v.message}）`).join('、');
+  throw new SnapshotError(
+    'VERSION_NOT_FOUND',
+    `归档清单中找不到版本 "${selector}"。可恢复的已淘汰版本：${list || '（无）'}。`,
+  );
+}
+
 export interface RestoreOptions {
   /** 租约建立后、读取载荷前暂停的毫秒数（演示/测试用，模拟“恢复暂停”） */
   holdMs?: number;
   /** 若提供该屏障文件路径，暂停期间轮询到文件出现即提前继续 */
   holdBarrier?: string;
+  /** 从灾备恢复库的归档清单中恢复已淘汰版本（其载荷仍在 blobs/ 中） */
+  archived?: boolean;
 }
 
 /**
  * 恢复指定版本到一个“新目录”。
  *
  * 流程：
- * 1. 在元数据锁内解析当前可见版本并写入 restore 租约（固定完整文件清单与哈希）。
- *    此后即使该版本被其他进程淘汰，本恢复仍按租约里的清单读完。
+ * 1. 在元数据锁内解析版本（可见版本，或 --archived 时的灾备归档版本）并写入 restore
+ *    租约（固定完整文件清单与哈希）。此后即使该版本被其他进程淘汰，本恢复仍按租约读完。
  * 2. 在目标的同级临时目录中逐文件复制并校验哈希；收集全部损坏文件。
  * 3. 任一文件损坏：删除临时目录、发布 CORRUPT_CONTENT（含受影响路径），
  *    目标目录始终不会被创建/发布；其他版本不受影响。
@@ -61,7 +80,9 @@ export function runRestore(root: string, selector: string, targetDir: string, op
 
   // 1) 解析版本 + 建立固定租约（同一元数据事务内完成，避免“解析后被淘汰”的窗口）
   const pinned = withMetaLock(root, (meta) => {
-    const version = resolveVersion(meta.versions, selector);
+    const version = options.archived
+      ? resolveArchivedVersion(meta.archived ?? [], selector)
+      : resolveVersion(meta.versions, selector);
     const leaseId = `lease-${randomId()}`;
     meta.leases.push({
       id: leaseId,

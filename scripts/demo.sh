@@ -114,7 +114,7 @@ cat <<EOF
   主库（完整四版本）: $MAIN_LIB
   容量治理库:         $CAP_LIB
   恢复输出:           $OUT_DIR
-  自动化断言验证:     npm run verify   （104 项断言，本机约 18 秒，要求 < 80 秒）
+  自动化断言验证:     npm run verify   （162 项断言，本机约 30 秒，要求 < 80 秒）
   重新生成夹具:       npm run fixtures
   命令帮助:           node --import tsx src/cli.ts help
 EOF

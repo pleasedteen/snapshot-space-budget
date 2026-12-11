@@ -16,7 +16,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -243,6 +243,11 @@ function blobFilePath(lib: string, hash: string): string {
   return join(lib, 'blobs', hash.slice(0, 2), hash);
 }
 
+/** 模拟“拔掉/接回备份盘”：把备份盘目录改名，CLI 即判定其离线/在线。 */
+function renameBackup(from: string, to: string): void {
+  renameSync(from, to);
+}
+
 function countFiles(dir: string): number {
   if (!existsSync(dir)) return 0;
   return walkRelative(dir).length;
@@ -293,7 +298,7 @@ async function main(): Promise<number> {
   mkdirSync(WORK, { recursive: true });
 
   // =========================================================================
-  section('场景 1 / 7：自带夹具 · 保存 · 列表 · 跨路径/跨版本去重 · 字节级恢复');
+  section('场景 1 / 8：自带夹具 · 保存 · 列表 · 跨路径/跨版本去重 · 字节级恢复');
   // =========================================================================
   {
     const s = join(WORK, 's1');
@@ -365,7 +370,7 @@ async function main(): Promise<number> {
   }
 
   // =========================================================================
-  section('场景 2 / 7：历史容量最小淘汰 + 入库峰值 + GC 回收未回收载荷');
+  section('场景 2 / 8：历史容量最小淘汰 + 入库峰值 + GC 回收未回收载荷');
   // =========================================================================
   {
     const s = join(WORK, 's2');
@@ -471,7 +476,7 @@ async function main(): Promise<number> {
   }
 
   // =========================================================================
-  section('场景 3 / 7：多进程并发 —— 暂停的恢复固定已淘汰版本，保存/GC 并行');
+  section('场景 3 / 8：多进程并发 —— 暂停的恢复固定已淘汰版本，保存/GC 并行');
   // =========================================================================
   {
     const s = join(WORK, 's3');
@@ -564,7 +569,7 @@ async function main(): Promise<number> {
   }
 
   // =========================================================================
-  section('场景 4 / 7：损坏内容 —— 受影响文件报告 · 目标不发布 · 自愈 · 其他版本可恢复');
+  section('场景 4 / 8：损坏内容 —— 受影响文件报告 · 目标不发布 · 自愈 · 其他版本可恢复');
   // =========================================================================
   {
     const s = join(WORK, 's4');
@@ -633,7 +638,7 @@ async function main(): Promise<number> {
   }
 
   // =========================================================================
-  section('场景 5 / 7：强制终止（kill -9）后重开只见完整提交，残留可回收、锁可接管');
+  section('场景 5 / 8：强制终止（kill -9）后重开只见完整提交，残留可回收、锁可接管');
   // =========================================================================
   {
     // ---- 5a：提交前崩溃：新版本不可见，已提升的孤儿载荷与死租约由 GC 回收 ----
@@ -708,6 +713,272 @@ async function main(): Promise<number> {
     const restoreCrashTree = runCli(['restore', '--root', lib2, '2', join(s2, 'r-crash-tree')]);
     check('重新保存的树可完整恢复', restoreCrashTree.code === 0, restoreCrashTree.stderr);
     assertTreeEqual('恢复的崩溃树与源一致', WCrash, join(s2, 'r-crash-tree'));
+  }
+
+  // =========================================================================
+  section('场景 6 / 8：离线灾备 —— 班前基线 · 盘离线照常保存/GC · 接回只追加 · 2MiB 约束');
+  // =========================================================================
+  {
+    const s = join(WORK, 's6');
+    const lib = join(s, 'lib');
+    const backup = join(s, 'backup-disk');
+    const backupOffline = join(s, 'backup-disk-OFFLINE');
+    const src = join(s, 'studio');
+    const MiB = 1024 * 1024;
+    const KiB = 1024;
+
+    // ---- 6.1 班前：32 MiB 共用底图 + 工程文件，建库、保存、基线 ----
+    mkdirSync(src, { recursive: true });
+    writeFileSync(join(src, 'basemap.img'), sizedBytes(61, 32 * MiB));
+    writeFileSync(join(src, 'project.json'), Buffer.from('{"shift":"night"}'));
+    runCli(['init', '--root', lib, '--history-capacity', '256MiB', '--ingest-peak', '512MiB']);
+    const baseSave = runJson(['save', '--root', lib, src, '-m', '班前基线版本']);
+    check('班前保存为 #1', baseSave?.seq === 1 && baseSave.fileCount === 2, JSON.stringify(baseSave).slice(0, 200));
+
+    const bInit = runJson(['backup', 'init', backup, '--root', lib]);
+    check('backup init 建立基线（1 基线帧、复制全部载荷约 32MiB）',
+      bInit?.ok === true && bInit.journalFrames === 1 && bInit.blobsCopied === 2 &&
+        bInit.blobBytesCopied === 32 * MiB + Buffer.byteLength('{"shift":"night"}'),
+      JSON.stringify(bInit).slice(0, 240));
+    check('基线后待发箱清空（基线版本已被基线帧覆盖）',
+      runJson(['backup', 'status', '--root', lib])?.outboxPending === 0);
+
+    // ---- 6.2 拔盘：离线期间连续四次各替换一份 256 KiB 音轨 ----
+    renameBackup(backup, backupOffline);
+    const offline = runJson(['backup', 'status', '--root', lib]);
+    check('备份盘离线被识别（online=false），保存不受影响', offline.configured === true && offline.online === false);
+    const syncOffline = runJson(['backup', 'sync', '--root', lib]);
+    check('盘离线时 backup sync 安全空转且报告积压数',
+      syncOffline.online === false && syncOffline.framesShipped === 0 && syncOffline.pendingOutbox === 0);
+
+    const trackSeeds = [71, 72, 73, 74];
+    for (let i = 0; i < 4; i++) {
+      const dir = join(src, 'audio');
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'track.wav'), sizedBytes(trackSeeds[i], 256 * KiB));
+      writeFileSync(join(src, 'project.json'), Buffer.from(`{"shift":"night","take":${i + 1}}`));
+      const r = runJson(['save', '--root', lib, src, '-m', `第${i + 1}次替换音轨`]);
+      check(`第${i + 1}次离线保存成功为 #${i + 2}（底图复用、仅音轨等为新增量）`,
+        r?.seq === i + 2 && r.reusedBlobs >= 1, JSON.stringify(r).slice(0, 160));
+    }
+    const pendingAfter4 = runJson(['backup', 'status', '--root', lib]);
+    check('离线四次保存后待发箱积压 4 条', pendingAfter4.outboxPending === 4,
+      `pending=${pendingAfter4.outboxPending}`);
+
+    // ---- 6.3 离线期间 GC：未送走的载荷必须被 outbox 根保留 ----
+    const gcOffline = runJson(['gc', '--root', lib]);
+    check('盘离线 GC 不回收任何未送走载荷（removedBlobs=0）',
+      gcOffline.removedBlobs === 0 && gcOffline.removedBlobBytes === 0, JSON.stringify(gcOffline));
+
+    // ---- 6.4 接回：只在盘尾追加，计量基线之外的全部送达数据 ----
+    const bytesBefore = totalFileBytes(backupOffline);
+    renameBackup(backupOffline, backup);
+    const sync1 = runJson(['backup', 'sync', '--root', lib]);
+    const bytesAfter = totalFileBytes(backup);
+    const totalShipped = bytesAfter - bytesBefore;
+    check('接回后一次 sync 送出 4 个完整保存帧，待发箱清零',
+      sync1.framesShipped === 4 && sync1.pendingOutbox === 0 && sync1.lastCompleteSeq === 5,
+      JSON.stringify(sync1));
+    check('每份 256KiB 音轨只送一次：新增 4 份音轨 + 4 份工程文件小载荷',
+      sync1.blobsCopied === 8, `blobsCopied=${sync1.blobsCopied}`);
+    check('★ 基线之外送到备份盘的全部数据 ≤ 2 MiB（实际约 1 MiB）',
+      totalShipped <= 2 * MiB, `实际送达 ${totalShipped} B = ${(totalShipped / MiB).toFixed(3)} MiB`);
+    check('其中新增载荷字节 = 4×256KiB + 小工程文件（<1.1MiB）',
+      sync1.blobBytesShipped === 4 * 256 * KiB +
+        trackSeeds.reduce((sum, _, i) => sum + Buffer.byteLength(`{"shift":"night","take":${i + 1}}`), 0),
+      `blobBytesShipped=${sync1.blobBytesShipped}`);
+
+    // 只追加校验：盘上仍是一个 journal.log，且完整帧 = 基线 1 + 保存 4
+    const status1 = runJson(['backup', 'status', '--root', lib]);
+    check('备份盘日志帧 = 5（1 基线 + 4 保存），无半次保存',
+      status1.backupFrames === 5 && status1.tornFrames === 0 && status1.lastCompleteSeq === 5,
+      JSON.stringify({ f: status1.backupFrames, t: status1.tornFrames }));
+
+    // ---- 6.5 sync 幂等：再 sync 不产生任何写入 ----
+    const sync2 = runJson(['backup', 'sync', '--root', lib]);
+    check('重复 sync 幂等（0 帧、0 载荷、0 追加）',
+      sync2.framesShipped === 0 && sync2.blobsCopied === 0 && sync2.blobBytesShipped === 0 &&
+        sync2.journalBytesAppended === 0, JSON.stringify(sync2));
+
+    // ---- 6.6 原库丢失：默认恢复到最后一次完整保存，逐字节还原并继续编号 ----
+    const recovered = join(s, 'recovered');
+    const rec = runJson(['backup', 'recover', backup, recovered]);
+    check('默认恢复到最后完整保存点 seq=5', rec?.point?.kind === 'save' && rec.point.seq === 5,
+      JSON.stringify(rec?.point));
+    check('恢复库可见版本 1..5，nextSeq 接续为 6', rec.versions === 5 && rec.nextSeq === 6);
+    const recProbe = join(s, 'rec-probe');
+    runCli(['restore', '--root', recovered, 'latest', recProbe]);
+    assertTreeEqual('恢复库还原最后一次保存的全部素材（含 32MiB 底图与第4份音轨）', src, recProbe);
+
+    // 恢复后继续编号入库
+    writeFileSync(join(src, 'audio', 'track.wav'), sizedBytes(75, 256 * KiB));
+    const afterRec = runJson(['save', '--root', recovered, src, '-m', '恢复后继续入库']);
+    check('恢复出的库继续编号入库为 #6', afterRec?.seq === 6, JSON.stringify(afterRec).slice(0, 160));
+
+    // ---- 6.7 时间点恢复：任一次完整保存都能重建当时的版本列表与素材 ----
+    for (const take of [2, 3, 4]) {
+      const seq = take + 1; // 第 take 次替换对应版本序号
+      const target = join(s, `rec-at${seq}`);
+      const r = runJson(['backup', 'recover', backup, target, '--at-seq', String(seq)]);
+      check(`--at-seq ${seq} 恢复到第 ${take} 次完整保存点`, r?.point?.seq === seq && r.nextSeq === seq + 1,
+        JSON.stringify(r?.point));
+      if (seq < 5) {
+        // 早于最后完整保存点的时间点恢复必须脱钩，避免同序号新帧污染只追加盘
+        check(`时间点恢复 #${seq} 与原备份盘脱钩（backupDetached=true）`,
+          r.backupDetached === true, JSON.stringify({ detached: r.backupDetached }));
+        check('脱钩库的 backup status 显示未配置备份盘',
+          runJson(['backup', 'status', '--root', target])?.configured === false);
+      }
+      // 重建当时的源树做字节比对
+      const expectDir = join(s, `expect-take${take}`);
+      mkdirSync(expectDir, { recursive: true });
+      writeFileSync(join(expectDir, 'basemap.img'), sizedBytes(61, 32 * MiB));
+      mkdirSync(join(expectDir, 'audio'), { recursive: true });
+      writeFileSync(join(expectDir, 'audio', 'track.wav'), sizedBytes(trackSeeds[take - 1], 256 * KiB));
+      writeFileSync(join(expectDir, 'project.json'), Buffer.from(`{"shift":"night","take":${take}}`));
+      const probe = join(s, `probe-take${take}`);
+      runCli(['restore', '--root', target, 'latest', probe]);
+      assertTreeEqual(`保存点 #${seq} 的素材与第 ${take} 次替换时逐字节一致`, expectDir, probe);
+    }
+
+    // 默认恢复（最后点）应保持与原盘接续，且原盘只追加日志不被后续保存破坏
+    check('默认恢复库 backupDetached=false 且仍登记原备份盘',
+      rec.backupDetached === false &&
+        (JSON.parse(readFileSync(join(recovered, 'library.json'), 'utf8'))?.backup?.path ?? '') === backup);
+    const badPoint = runJsonExpectError(['backup', 'recover', backup, join(s, 'no-such-point'), '--at-seq', '999'], 4, 'VERSION_NOT_FOUND');
+    check('不存在的保存点返回 VERSION_NOT_FOUND', badPoint?.code === 'VERSION_NOT_FOUND');
+
+    // ---- 6.8 错误防护：非空目录拒绝建基线；跨库配对拒绝 ----
+    const otherLib = join(s, 'other-lib');
+    runCli(['init', '--root', otherLib]);
+    const mismatch = runJsonExpectError(['backup', 'init', backup, '--root', otherLib], 4, 'BAD_ARGS');
+    check('对非空备份盘再次 backup init 被拒绝', mismatch?.code === 'BAD_ARGS');
+  }
+
+  // =========================================================================
+  section('场景 7 / 8：离线灾备 —— 淘汰版本仍可恢复 · 接收中断半次保存 · 归档取回');
+  // =========================================================================
+  {
+    const s = join(WORK, 's7');
+    const lib = join(s, 'lib');
+    const backup = join(s, 'disk');
+    const offline = join(s, 'disk-off');
+    const v1 = join(s, 'v1');
+    const v2 = join(s, 'v2');
+    const v3 = join(s, 'v3');
+    makeTree(v1, [['f.bin', 150, 81]]);
+    makeTree(v2, [['f.bin', 150, 82]]);
+    makeTree(v3, [['f.bin', 150, 83]]);
+
+    runCli(['init', '--root', lib, '--history-capacity', '200', '--ingest-peak', '1000000']);
+    runJson(['save', '--root', lib, v1, '-m', 'v1']);
+    runJson(['backup', 'init', backup, '--root', lib]);
+
+    // 离线两次保存：历史容量 200B 导致 #1、#2 依次被淘汰
+    renameBackup(backup, offline);
+    const sv2 = runJson(['save', '--root', lib, v2, '-m', 'v2']);
+    const sv3 = runJson(['save', '--root', lib, v3, '-m', 'v3']);
+    check('离线保存 v2/v3 依次淘汰 #1、#2',
+      sv2.evicted?.map((e: any) => e.seq).join() === '1' && sv3.evicted?.map((e: any) => e.seq).join() === '2');
+    check('主库当前只剩可见 #3（#1/#2 已淘汰，主库无法新恢复）',
+      JSON.stringify(runJson(['list', '--root', lib]).versions.map((x: any) => x.seq)) === '[3]');
+    // 离线 GC 保留未送走的淘汰载荷
+    check('离线 GC 保留待发箱固定的全部载荷（0 回收）',
+      runJson(['gc', '--root', lib]).removedBlobs === 0);
+
+    renameBackup(offline, backup);
+    const sync = runJson(['backup', 'sync', '--root', lib]);
+    check('接回后淘汰版本的保存帧与载荷全部送达（2 帧、2 份新载荷各 150B）',
+      sync.framesShipped === 2 && sync.blobsCopied === 2 && sync.blobBytesShipped === 300, JSON.stringify(sync));
+
+    // 恢复到 seq=2：该点 #1 刚被淘汰，归档中应保留 #1 的完整素材
+    const at2 = join(s, 'rec-at2');
+    const r2 = runJson(['backup', 'recover', backup, at2, '--at-seq', '2']);
+    check('保存点 #2：可见 1 个版本、归档 1 个已淘汰版本（#1）',
+      r2.versions === 1 && r2.archivedVersions === 1 && r2.nextSeq === 3, JSON.stringify(r2));
+    runCli(['restore', '--root', at2, '1', join(s, 'arch-v1'), '--archived']);
+    assertTreeEqual('已淘汰的 #1 仍能按原路径原字节从备份恢复', v1, join(s, 'arch-v1'));
+
+    // 默认恢复到最后点 seq=3：归档同时含 #1、#2
+    const latest = join(s, 'rec-latest');
+    const rl = runJson(['backup', 'recover', backup, latest]);
+    check('最后保存点：可见 #3，归档 #1/#2 共 2 个', rl.versions === 1 && rl.archivedVersions === 2);
+    runCli(['restore', '--root', latest, '2', join(s, 'arch-v2'), '--archived']);
+    assertTreeEqual('归档 #2 素材逐字节正确', v2, join(s, 'arch-v2'));
+    runCli(['restore', '--root', latest, '3', join(s, 'vis-v3')]);
+    assertTreeEqual('可见 #3 素材逐字节正确', v3, join(s, 'vis-v3'));
+    check('恢复库 GC 保留归档载荷（0 回收），归档可反复取回',
+      runJson(['gc', '--root', latest]).removedBlobs === 0);
+
+    // ---- 7.x 接收进程中断：盘尾只留半次保存，默认回到上一次完整保存 ----
+    const lib2 = join(s, 'lib2');
+    const disk2 = join(s, 'disk2');
+    const w1 = join(s, 'w1');
+    const w2 = join(s, 'w2');
+    makeTree(w1, [['a.bin', 100, 91]]);
+    makeTree(w2, [['b.bin', 100, 92]]);
+    runCli(['init', '--root', lib2, '--history-capacity', '1GiB', '--ingest-peak', '1GiB']);
+    runJson(['save', '--root', lib2, w1, '-m', 'w1']);
+    runJson(['backup', 'init', disk2, '--root', lib2]);
+    runJson(['save', '--root', lib2, w2, '-m', 'w2']);
+    const torn = runCli(['backup', 'sync', '--root', lib2, '--fault', 'torn-journal'], 15_000);
+    check('故障注入的接收进程被 SIGKILL（盘尾留半次保存）', torn.signal === 'SIGKILL',
+      `code=${torn.code} signal=${torn.signal}`);
+    const stTorn = runJson(['backup', 'status', '--root', lib2]);
+    check('status 报告盘尾 1 个半次保存，最后完整点仍是基线（seq=0）',
+      stTorn.tornFrames === 1 && stTorn.lastCompleteSeq === 0 && stTorn.outboxPending === 1,
+      JSON.stringify({ t: stTorn.tornFrames, seq: stTorn.lastCompleteSeq, p: stTorn.outboxPending }));
+
+    const reSync = runJson(['backup', 'sync', '--root', lib2]);
+    check('重新 sync 截断半帧并补送完整帧（tornFramesTruncated=1，完整点 seq=2）',
+      reSync.tornFramesTruncated === 1 && reSync.framesShipped === 1 && reSync.lastCompleteSeq === 2,
+      JSON.stringify(reSync));
+    const rec2 = runJson(['backup', 'recover', disk2, join(s, 'rec2')]);
+    check('恢复默认到上一次完整保存 #2，无残留半帧',
+      rec2.point.kind === 'save' && rec2.point.seq === 2 && rec2.tornFramesIgnored === 0,
+      JSON.stringify(rec2.point));
+    assertTreeEqual('恢复库 #2 素材完整', w2, (() => {
+      const probe = join(s, 'rec2-probe');
+      runCli(['restore', '--root', join(s, 'rec2'), 'latest', probe]);
+      return probe;
+    })());
+    const cont = runJson(['save', '--root', join(s, 'rec2'), w2, '-m', '恢复后继续']);
+    check('半次保存恢复出的库仍能继续编号入库（#3）', cont?.seq === 3, JSON.stringify(cont).slice(0, 120));
+
+    // ---- 7.y “帧已落盘但待发记录未删”的崩溃窗口：重连 sync 必须清掉过时记录，
+    //         否则它会永久固定载荷、造成 GC 泄漏 ----
+    const lib3 = join(s, 'lib3');
+    const disk3 = join(s, 'disk3');
+    const z1 = join(s, 'z1');
+    makeTree(z1, [['k.bin', 80, 95]]);
+    runCli(['init', '--root', lib3, '--history-capacity', '1GiB', '--ingest-peak', '1GiB']);
+    runJson(['save', '--root', lib3, z1, '-m', 'z1']);
+    runJson(['backup', 'init', disk3, '--root', lib3]);
+    const z2 = join(s, 'z2');
+    makeTree(z2, [['m.bin', 70, 96]]);
+    const z2save = runJson(['save', '--root', lib3, z2, '-m', 'z2']);
+    const z2seq = z2save.seq as number;
+    // 先正常 sync 把帧送走……
+    runJson(['backup', 'sync', '--root', lib3]);
+    check('正常 sync 后待发箱为空', runJson(['backup', 'status', '--root', lib3]).outboxPending === 0);
+    // …再人工伪造一条“帧在盘上、记录却残留”的过时待发记录
+    const framePayload = (() => {
+      const meta = JSON.parse(readFileSync(join(lib3, 'library.json'), 'utf8'));
+      return {
+        format: 1, libraryId: meta.libraryId, kind: 'save', seq: z2seq,
+        version: meta.versions.find((v: any) => v.seq === z2seq),
+        visibleAfter: meta.versions, evicted: [], evictions: [],
+        nextSeqAfter: meta.nextSeq, config: meta.config, createdAt: new Date().toISOString(),
+      };
+    })();
+    writeFileSync(join(lib3, 'outbox', `${z2seq}.json`), JSON.stringify(framePayload));
+    check('伪造的过时待发记录存在且固定载荷', existsSync(join(lib3, 'outbox', `${z2seq}.json`)));
+    const syncOrphan = runJson(['backup', 'sync', '--root', lib3]);
+    check('重连 sync 识别并删除“已落盘帧”的过时待发记录（不重复送帧）',
+      syncOrphan.framesShipped === 0 && !existsSync(join(lib3, 'outbox', `${z2seq}.json`)),
+      JSON.stringify(syncOrphan));
+    check('清理后待发箱归零，备份盘完整点不变',
+      runJson(['backup', 'status', '--root', lib3]).outboxPending === 0 && syncOrphan.lastCompleteSeq === z2seq);
   }
 
   // =========================================================================
