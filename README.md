@@ -7,6 +7,9 @@
 - 纯 TypeScript 实现，**运行时零第三方依赖**（仅开发依赖 `typescript` / `tsx` / `@types/node`）。
 - 保存、恢复、回收可由**不同操作系统进程**并发协作，靠原子元数据发布 + 文件锁 + 租约协调。
 - 自带确定性数据夹具与 104 项端到端断言；一条命令在本机约 **18 秒**跑完验证（上限 80 秒）。
+- **内置本地灾备（DR）**：一份只读基线 + 每次保存一个按序批次（增量内容寻址，共用大素材不重复传送），
+  接收可暂停/补齐，工作库丢失后仅凭基线与材料恢复到最后完整批（末批中断也可）；
+  另有 `scripts/verify-dr.ts` 的 **132 项灾备断言**（`npm run verify:dr`，约 19 秒）与 `bash scripts/dr-demo.sh` 讲解演示。
 
 ---
 
@@ -27,6 +30,10 @@ VERIFY PASSED
 ```
 
 任一断言失败时脚本以非零码退出并打印失败项。也可以用 `npm test`（等价于 `npm run verify`）。
+
+灾备契约（只读基线 / 分批收取 / 暂停补齐 / 丢库恢复 / 256 KiB 与 3 秒指标）由独立的
+`npm run verify:dr`（`scripts/verify-dr.ts`，132 项真实子进程断言）覆盖；
+带讲解与实测数字的演示见 `npm run demo:dr`（`scripts/dr-demo.sh`）。
 
 > 环境：Node.js ≥ 20.19（开发与验证使用 Node 22），Linux/macOS。无需网络服务、无需数据库。
 
@@ -75,6 +82,7 @@ node --import tsx src/cli.ts <命令> [参数]     # 或 npx tsx src/cli.ts <命
 | `stats` | 两套容量账与载荷分类（可见引用 / 租约固定 / 可回收垃圾 / 暂存） |
 | `check` | 重算 `blobs/` 全部载荷 sha256 并核对可见引用；损坏时退出码 3 |
 | `config [--history-capacity <大小>] [--ingest-peak <大小>]` | 查看或在线调整容量配置 |
+| `dr baseline/collect/pause/resume/receive/recover/status/verify` | **本地灾备**：只读基线、每保存一批、暂停/补齐接收、丢库恢复、批次账与完整性（详见 §12） |
 | `help` | 内置帮助 |
 
 容量写法：纯数字按字节；`K/KB/KiB`、`M/MB/MiB`、`G/GB/GiB` 按 1024 进制，例如 `--history-capacity 20KB`。
@@ -223,10 +231,19 @@ src/
     gc.ts                # 根集合回收、死租约 reap、暂存清理、dry-run
     leases.ts            # 租约失效判定与展示
     check.ts             # 全库完整性巡检
+    dr/
+      format.ts          # 灾备区路径、批次二进制容器（魔数+长度帧+原始载荷+sha256尾）、巡检/抽取
+      baseline.ts        # 只读基线创建/加载/校验、工作库 dr-link.json 关联、只读位
+      batches.ts         # 一次保存→一批（跨批增量去重）、save 自动钩子、dr collect 补包
+      receiver.ts        # 暂停标记、基线播种、按 seq 连续应用批次、末批中断前缀恢复
+      status.ts          # dr status 传送账/连续性、dr verify 全材料校验
+      cli.ts             # `dr` 命令组参数分发与人类/JSON 输出
 scripts/
   make-fixtures.ts       # 确定性生成 fixtures/
   verify.ts              # 104 项端到端断言（真实子进程 + 故障注入 + 屏障暂停）
-  demo.sh                # 本机讲解演示
+  verify-dr.ts           # 132 项灾备断言（256KiB/3s/暂停补齐/末批中断/丢库一致性）
+  demo.sh                # 本机讲解演示（常规库）
+  dr-demo.sh             # 灾备讲解演示（含实测传送字节与恢复耗时）
 fixtures/                # 自带数据夹具 + manifest.json
 ```
 
@@ -262,3 +279,175 @@ fixtures/                # 自带数据夹具 + manifest.json
   长耗时的恢复通过租约参与 GC 根集合，避免任何全局停顿。
 - **不压缩载荷**：需求要求“每份副本按原始字节数计”且恢复按字节原样，内容寻址 + sha256
   已提供去重；压缩会使字节账与完整性口径复杂化，故载荷即原始字节。
+
+## 12. 本地灾备（DR）：只读基线 + 按提交分批 + 断点恢复
+
+在内容寻址快照库之上增加一条**本地灾备链路**：把工作库在某提交点固化为一份
+**只读基线**，之后**每次成功保存对应一个按提交序号有序的批次**；接收端可以暂停，
+暂停期间工作库的保存、淘汰、GC 全部照常，恢复接收后按序补齐漏收批次；
+工作库整体丢失时，仅凭基线与已收到的批次材料即可把库重建到**最后一批完整提交**，
+即使最后一批的传输中断（截断/半成品/进程被杀）也不受影响，且重建后的
+**版本列表、淘汰审计结果、文件字节与原库逐项一致**。
+
+### 12.1 拓扑与磁盘布局
+
+灾备区（`--dr/--store <dir>`）是独立于工作库的目录（可放在另一块盘/另一个目录模拟灾备站点），
+工作库根目录下的 `dr-link.json` 只记录“我关联了哪个灾备区”：
+
+```
+<work-root>/
+  library.json / blobs/ / ...        # 工作库（可被保存/淘汰/GC；丢失即灾难场景）
+  dr-link.json                       # 灾备关联：store 绝对路径、baselineId、baselineSeq
+<dr-store>/
+  dr.json                            # 灾备区描述符（storeId、基线序号、来源路径审计）
+  baseline/
+    baseline.json                    # 只读基线清单：完整元数据快照(versions/evictions/
+                                     #   config/commits，租约清空) + 载荷索引 + baselineSeq
+    blobs/ab/<sha256>                 # 基线时刻 blobs/ 的全量原样副本（文件 0444/目录 0555）
+  batches/
+    000002-<batchId>.batch           # 每批一个不可变容器（先 *.tmp 再原子 rename）
+    000003-<batchId>.batch
+    …
+  state/
+    receive-paused.json              # 接收暂停标记（dr pause 写入，dr resume 删除）
+```
+
+批次容器是零依赖的简单二进制格式：`magic "SNAPDRB1"(8) + headerLen(u32LE) +
+清单 JSON + 各内嵌载荷原始字节 + 整包 sha256 尾(32)`。清单 `DrBatchManifest`
+完整携带该次提交的 `VersionRecord`（路径/哈希/大小/ID/时间/说明）与同批
+`EvictionRecord[]`（含精确 `evictedAt`），以及本包内嵌的载荷引用；
+容器自带长度帧与校验尾，任何截断/位翻转都会被 `inspectBatchFile`/`dr verify`
+判定为无效。
+
+### 12.2 标准流程（与 `scripts/dr-demo.sh` 一致）
+
+```bash
+# 1) 工作库正常初始化并保存“含 4 MiB 共用素材”的基线版本 #1
+node --import tsx src/cli.ts init -r ./work-lib --history-capacity 1GiB --ingest-peak 1GiB
+node --import tsx src/cli.ts save -r ./work-lib ./assets-v1 -m '基线：4MiB 共用素材'
+
+# 2) 建立只读基线（复制全部载荷 + 元数据快照 + 写关联 + chmod 只读）
+node --import tsx src/cli.ts dr baseline -r ./work-lib --dr ./dr-store
+
+# 3) 之后每次 save 提交成功后自动追加一个批次（无需额外命令）
+node --import tsx src/cli.ts save -r ./work-lib ./edit-v2 -m '替换 64KiB #1'
+node --import tsx src/cli.ts save -r ./work-lib ./edit-v3 -m '替换 64KiB #2'
+node --import tsx src/cli.ts save -r ./work-lib ./edit-v4 -m '替换 64KiB #3'
+
+# 4) 暂停接收（标记持久化；也可对具体接收端 --to <replica> 同时打标）
+node --import tsx src/cli.ts dr pause  --dr ./dr-store
+
+# 暂停期间工作库的保存（含历史容量淘汰）与 gc 照常完成，批次仍由保存钩子写入灾备区
+node --import tsx src/cli.ts save -r ./work-lib ./more -m '暂停中的保存'
+node --import tsx src/cli.ts gc   -r ./work-lib
+
+# 5) 恢复接收并把漏收批次按序应用到接收端库（可重复执行，幂等）
+node --import tsx src/cli.ts dr resume  --dr ./dr-store
+node --import tsx src/cli.ts dr receive  --dr ./dr-store --to ./replica-lib
+
+# 6) 工作库丢失：仅凭 dr-store（基线+已收批次）在新目录重建到最后完整批
+rm -rf ./work-lib
+node --import tsx src/cli.ts dr recover --dr ./dr-store --to ./recovered-lib
+node --import tsx src/cli.ts list -r ./recovered-lib     # 版本列表与原库一致
+node --import tsx src/cli.ts restore -r ./recovered-lib latest ./out
+```
+
+未使用自动钩子时（例如对旧库或只想显式分批），可用
+`dr collect -r <工作库> --dr <灾备区>` 依据 `library.json` 中只追加的
+提交日志 `meta.commits` 按序号补齐所有缺失批次；`dr collect --fault crash-mid-batch`
+可注入“生产批次中途 SIGKILL”（留下 `.tmp-*` 半截包，正式批次不出现）。
+
+### 12.3 为什么三批含清单 ≤ 256 KiB
+
+批次只内嵌**基线与此前批次尚未覆盖的内容寻址载荷**：建立基线时 4 MiB 共用素材
+（以及首个 64 KiB 文件、工程小文件）已随基线传送；三次保存各替换一个
+64 KiB 文件，新内容是三个不同哈希，每批恰好内嵌 1 × 64 KiB。每批清单只含
+路径/哈希/大小等元数据（本场景约 0.7 KB），加上 12 B 帧与 32 B 校验尾。
+
+`scripts/verify-dr.ts` DR-1 与 `scripts/dr-demo.sh` 实测（确定性合成数据）：
+
+```
+三批含清单合计传送 = 198 957 B ≈ 194.3 KiB（上限 256 KiB）
+  载荷净增量 3 × 64 KiB = 192.0 KiB
+  清单/帧/校验尾合计约 2.3 KiB
+单次 dr recover 整进程墙钟 ≈ 0.26 s；recover+list 两进程合计 ≈ 0.46 s（上限 3 s）
+```
+
+传送量口径就是 `dr/batches/*.batch` 正式容器文件的字节和
+（`dr status --json` 的 `batchTransferBytes`、每次 `save --json` 的
+`dr.packageBytes` 同口径）；`.tmp-*` 半截文件不计入。基线的 4 MiB 是一次性
+起点材料，不属于“三批”。
+
+### 12.4 暂停 / 补齐与“末批中断也能恢复”
+
+- **暂停是接收端状态**：`dr pause` 在 `<dr-store>/state/receive-paused.json`
+  （可选再在 `--to` 接收端目录写 `dr-receive-paused.json`）落标记；
+  `dr receive`/`dr recover` 启动时先检查标记，命中即返回 `paused:true` 且不播种、
+  不应用。生产侧的批次写入是 save 提交后的本地动作，与接收标记无关，
+  所以暂停期间保存/淘汰/GC 全部能完成，批次在灾备区累积。
+- **补齐按序连续应用**：接收端是一个标准快照库，其 `library.json.nextSeq`
+  即下一个待应用序号。每批先把内嵌载荷以临时文件 + 原子 rename 落入
+  `replica/blobs`（逐载荷 sha256 校验，已存在完好载荷跳过），再在元数据锁内
+  核对序号与清单引用、**同时复现该批的版本追加与淘汰移除**，最后原子发布
+  `library.json`。元数据提交是批次生效的唯一标志；进程在载荷落盘后、元数据
+  提交前崩溃，重放幂等。
+- **末批中断**：枚举批次时对每个正式容器完整巡检（魔数/长度帧/整包 sha256 尾/
+  逐载荷哈希）。应用循环从 `nextSeq` 起只走“完整有效且序号连续”的批；
+  遇到被截断/损坏的正式包、同序号 `.tmp-*` 半成品或缺批，立即停在上一完整批，
+  报告 `incomplete:{seq,reason,file}` 与 `invalidBatches`，恢复库
+  `recoveredSeq` 即最后一批完整提交。截断的末批被 `dr verify` 以退出码 3 报出；
+  删掉坏包后 `dr collect` 重产该批（或重新拷贝完整包），再次 `dr recover`
+  即得到全量。DR-3/DR-3b 分别覆盖“截断正式包”“半成品临时包”“collect 中途
+  SIGKILL”三种中断。
+
+### 12.5 一致性保证
+
+恢复出的库不是“文件堆叠”，而是通过同一套 `library.json` 模型重放提交：
+
+- **版本列表一致**：每个 `VersionRecord`（含 `seq/id/message/createdAt/files`）
+  原样来自批次清单，恢复后 `list --json` 的版本数组与工作库删库前快照逐字段相等
+  （DR-1/DR-2 均做深比较断言）；
+- **淘汰结果一致**：批次携带同批 `EvictionRecord[]`，接收端把淘汰记录并入
+  审计并从可见 `versions` 移除对应序号——与源库“新版本与淘汰同一次原子发布”
+  的效果完全相同；因此恢复库对已淘汰版本新发起 `restore <seq>` 同样返回码 4；
+- **文件字节一致**：所有可见版本引用的哈希由“基线载荷 ∪ 各批内嵌载荷”覆盖，
+  应用前用 `verifyBlob` 逐条核对；恢复后 `check` 全通过，`restore` 产物与
+  原始源树 `diff -r`/逐字节比对一致（含 4 MiB 共用文件）；
+- 灾备材料侧的载荷并集甚至保留了源库已被 GC 回收的淘汰版本独有载荷
+  （基线/批次是独立副本，源库 GC 不影响灾备区）。
+
+### 12.6 `dr` 命令手册
+
+所有子命令接受 `-r,--root <工作库>`（仅 baseline/collect 需要）、
+`--dr/--store <灾备区>`、`--json`；位置简式 `dr baseline <工作库> <灾备区>`、
+`dr recover <灾备区> <新库目录>`、`dr receive <灾备区> [接收端]` 也支持。
+通用别名：`dr sync/apply/pull` = receive，`dr rebuild/restore-dr` = recover，
+`dr export/pack` = collect，`dr info/state` = status，`dr check` = verify。
+
+| 子命令 | 作用与关键 JSON 字段 / 退出码 |
+| --- | --- |
+| `dr baseline` | 建只读基线 + 写关联；返回 `baselineSeq/blobCount/blobBytes/readOnly`。重复建基线码 4 `DR_BASELINE_EXISTS`；空库码 5 `DR_NOT_READY` |
+| `dr collect` | 按 `meta.commits` 补齐缺失批次；返回 `emitted[{seq,packageBytes,payloadBytes,embeddedBlobs}]`、`totalBatchBytes`；`--fault crash-mid-batch` 故障注入 |
+| `dr pause` / `dr resume` | 写/删接收暂停标记（可配 `--to <replica>`）；JSON `paused`、`markers/removed` |
+| `dr receive` | 应用/追赶批次到 `--to`（默认 `<dr>/replica`）；返回 `appliedSeqs/recoveredSeq/pendingSeqs/incomplete/invalidBatches/elapsedMs/versions/evictions`；`--follow [--interval-ms]` 常驻循环；`--hold-barrier <file>` 确定性暂停点 |
+| `dr recover` | 灾难恢复到新目录（目标已存在默认码 4 `TARGET_EXISTS`，`--force` 幂等续收）；输出含 `versions` 列表与 `elapsedMs`，人类输出即正确版本列表 |
+| `dr status` | 基线摘要、每批 `seq/name/packageBytes/manifestBytes/valid/invalidReason`、`batchTransferBytes/batchPayloadBytes`、`latestCompleteSeq/gapSeq`、暂停态与可选接收端进度 |
+| `dr verify` | 重算基线载荷与每批容器/载荷哈希并检查连续性；有问题退出码 3 |
+| `dr help` | 子命令帮助 |
+
+新增错误码退出映射：`DR_BASELINE_EXISTS`→4；`DR_NOT_READY`→5；
+`DR_BATCH_INVALID`→3；`DR_IO`→1。`dr recover`/`dr receive` 遇到末尾不完整批
+**不**以失败退出：它们成功重建到最后完整批并在报告中给出 `incomplete`；
+只有基线缺失、清单引用载荷缺失等硬错误才非零退出。
+
+### 12.7 灾备验证覆盖（`scripts/verify-dr.ts`，132 项）
+
+| 场景 | 关键断言 |
+| --- | --- |
+| DR-1 性能与丢库恢复 | 基线 3 载荷/4.06 MiB、权限位 0444；三批各仅 1×64KiB 增量；传送 198 954 B ≤ 256 KiB；recover 墙钟与 recover+list 合计均 < 3 s；删库后恢复列表/ID/时间/淘汰深相等；`check` 通过；#1/#3/#4 字节比对（含 4 MiB） |
+| DR-2 暂停/淘汰/GC/补齐 | 容量 220 B 下暂停中保存 #2 淘汰 #1、GC 100 B、保存 #3 淘汰 #2、GC 120 B；暂停 receive 不播种；resume 后应用 [2,3]；接收端列表与淘汰审计（含 evictedAt）与源库逐字段一致；丢库再恢复一致；恢复库同样拒绝已淘汰 #1（码 4） |
+| DR-3 末批中断 | 截断正式批 #5 → 恢复到 #4 且报告 incomplete；`dr verify` 码 3；重产 #5 后全量；`collect --fault crash-mid-batch` 被 SIGKILL、留 `.tmp`、恢复仅到基线 #1、重 collect 后到 #3 且字节一致 |
+| DR-4 表面与边界 | help 关键字、重复基线码 4、缺参码 4、未知灾备区码 5、未知子命令码 4、目标已存在码 4/`--force` 幂等、`sync`/`rebuild` 别名、status/人类输出 |
+
+运行：`npm run verify:dr`（类型检查 + 132 项，本机约 19 秒）；
+讲解演示：`npm run demo:dr`。

@@ -8,8 +8,11 @@
     "typecheck": "tsc --noEmit",
     "fixtures": "tsx scripts/make-fixtures.ts",
     "verify": "tsc --noEmit && tsx scripts/verify.ts",
+    "verify:dr": "tsc --noEmit && tsx scripts/verify-dr.ts",
+    "verify:dr": "tsc --noEmit && tsx scripts/verify-dr.ts",
     "test": "npm run verify",
     "demo": "bash scripts/demo.sh",
+    "demo:dr": "bash scripts/dr-demo.sh",
     "cli": "tsx src/cli.ts"
   },
   "devDependencies": {

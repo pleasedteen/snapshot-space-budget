@@ -16,8 +16,10 @@ import {
 } from './fs-util.js';
 import { planEviction, scanContent } from './capacity.js';
 import { verifyBlob } from './integrity.js';
+import { emitForCommittedSave } from './dr/batches.js';
 import { SnapshotError } from './types.js';
 import type {
+  EvictionRecord,
   FileEntry,
   FaultMode,
   SaveReport,
@@ -179,40 +181,63 @@ export function runSave(root: string, sourceDir: string, options: { message?: st
       }
 
       const seq = meta.nextSeq;
+      const createdAt = nowIso();
       const version: VersionRecord = {
         seq,
         id: `ver-${randomId()}`,
         message,
-        createdAt: nowIso(),
+        createdAt,
         files: staged.map((s) => s.entry),
       };
 
       const victimSeqs = new Set(finalPlan.evict.map((v) => v.seq));
-      for (const victim of finalPlan.evict) {
-        meta.evictions.push({
+      // 完整淘汰审计记录（含精确 evictedAt），同时写入 evictions 与只追加提交日志，
+      // 后者是灾备“每保存一批”的权威清单来源。
+      const evictionRecords: EvictionRecord[] = finalPlan.evict.map((victim) => {
+        const rec: EvictionRecord = {
           seq: victim.seq,
           versionId: victim.id,
           message: victim.message,
           evictedAt: nowIso(),
           reason: 'history-capacity',
-        });
-      }
+        };
+        meta.evictions.push(rec);
+        return rec;
+      });
       // 淘汰与新版本同时出现在这一次原子写中
       meta.versions = meta.versions.filter((v) => !victimSeqs.has(v.seq));
       meta.versions.push(version);
       meta.nextSeq = seq + 1;
 
+      // 只追加提交日志：每次保存一条，完整保留版本与同批淘汰（灾备分批依据）
+      if (!Array.isArray(meta.commits)) meta.commits = [];
+      meta.commits.push({
+        seq,
+        version: JSON.parse(JSON.stringify(version)) as VersionRecord,
+        evictions: evictionRecords.map((e) => ({ ...e })),
+        committedAt: createdAt,
+      });
+
       // 保存租约随提交完成而撤销（新载荷已被可见版本引用）
       meta.leases = meta.leases.filter((l) => l.id !== leaseId);
 
-      return { version, evicted: finalPlan.evict, dedupAfter: finalPlan.dedupAfter };
+      return { version, evicted: finalPlan.evict, evictionRecords, dedupAfter: finalPlan.dedupAfter };
     });
 
     // 7) 清理本保存暂存目录（正常情况下文件已全部移走/删除）
     rmSync(stagingDir, { recursive: true, force: true });
 
+    // 7b) 灾备自动分批：若本库关联了灾备区，本次提交对应追加一个批次。
+    //     DR 失败只记录到报告，不改变“保存已提交”的事实。
+    const drReport = emitForCommittedSave(root, {
+      seq: committed.version.seq,
+      version: committed.version,
+      evictions: committed.evictionRecords,
+      committedAt: committed.version.createdAt,
+    });
+
     const afterScan = scanContent(root);
-    return {
+    const report: SaveReport = {
       ok: true,
       seq: committed.version.seq,
       id: committed.version.id,
@@ -229,6 +254,8 @@ export function runSave(root: string, sourceDir: string, options: { message?: st
       newBlobs,
       repairedBlobs,
     };
+    if (drReport) report.dr = drReport;
+    return report;
   } catch (err) {
     // 失败清理：删除本保存暂存；撤销租约。版本状态从未被修改。
     try {

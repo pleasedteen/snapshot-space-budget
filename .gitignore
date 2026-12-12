@@ -6,7 +6,9 @@ npm-debug.log*
 demo-library/
 demo-capacity/
 demo-output/
+dr-demo-work/
 verify-work/
+verify-work-dr/
 
 # 系统/编辑器
 .DS_Store

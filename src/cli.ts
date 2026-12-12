@@ -21,6 +21,7 @@ import { describeLeases } from './core/leases.js';
 import { formatBytes, parseSize } from './core/fs-util.js';
 import { SnapshotError } from './core/types.js';
 import type { FaultMode, GcReport, SaveReport } from './core/types.js';
+import { runDrCommand } from './core/dr/cli.js';
 
 // ---------------------------------------------------------------------------
 // 参数解析
@@ -35,8 +36,11 @@ interface ParsedArgs {
 const VALUE_FLAGS = new Set([
   'root', 'r', 'message', 'm', 'history-capacity', 'ingest-peak',
   'hold-ms', 'hold-barrier', 'fault',
+  // dr 命令组的选项（解析器在分发前统一识别）
+  'dr', 'store', 'dr-dir', 'backup-dir', 'to', 'target', 'replica',
+  'output', 'interval-ms',
 ]);
-const BOOL_FLAGS = new Set(['json', 'dry-run', 'help', 'h', 'force']);
+const BOOL_FLAGS = new Set(['json', 'dry-run', 'help', 'h', 'force', 'follow', 'paused']);
 const FLAG_ALIAS: Record<string, string> = { r: 'root', m: 'message', h: 'help' };
 
 function parseArgs(argv: string[]): ParsedArgs {
@@ -137,19 +141,24 @@ function exitCodeFor(code: SnapshotError['code']): number {
     case 'HISTORY_EXCEEDED':
       return 2;
     case 'CORRUPT_CONTENT':
+    case 'DR_BATCH_INVALID':
       return 3;
     case 'VERSION_NOT_FOUND':
     case 'TARGET_EXISTS':
     case 'BAD_ARGS':
     case 'BAD_PATH':
     case 'BAD_SOURCE':
+    case 'DR_BASELINE_EXISTS':
       return 4;
     case 'NOT_INITIALIZED':
+    case 'DR_NOT_READY':
       return 5;
     case 'LOCK_TIMEOUT':
       return 6;
     case 'CONFIG_INVALID':
       return 7;
+    case 'DR_IO':
+      return 1;
     default:
       return 1;
   }
@@ -172,6 +181,16 @@ function printSaveHuman(r: SaveReport): void {
     for (const e of r.evicted) process.stdout.write(`    - #${e.seq} ${e.message}（${e.id}）\n`);
   } else {
     process.stdout.write('  本次无需淘汰历史版本。\n');
+  }
+  if (r.dr) {
+    if (r.dr.ok) {
+      process.stdout.write(
+        `  灾备批次: #${r.dr.seq} ${r.dr.batchId}，容器 ${formatBytes(r.dr.packageBytes)}` +
+          `（新增载荷 ${r.dr.embeddedBlobs} 份 / ${formatBytes(r.dr.payloadBytes)}，复用材料 ${r.dr.reusedFromMaterial} 份）\n`,
+      );
+    } else {
+      process.stderr.write(`  ⚠ 灾备批次产出失败（保存已提交，不影响版本）: ${r.dr.error}\n`);
+    }
   }
 }
 
@@ -222,6 +241,12 @@ const HELP = `
       校验全部载荷与可见引用的 sha256/大小完整性
   config [--history-capacity <大小>] [--ingest-peak <大小>]
       查看或修改容量配置（只影响后续保存的淘汰与峰值判定）
+  dr <子命令> [选项]
+      本地灾备：dr baseline 建只读基线；save 后自动分批；dr pause/resume
+      暂停/恢复接收；dr receive 补齐批次；dr recover 在工作库丢失时仅凭
+      基线+材料恢复到最后完整批；dr status / dr verify 查看传送账与完整性。
+      子命令: baseline | collect | pause | resume | receive | recover | status | verify | help
+      详细用法: node --import tsx src/cli.ts dr help
   help
       显示本帮助
 
@@ -478,6 +503,11 @@ function main(argv: string[]): number {
         return cmdCheck(args, asJson);
       case 'config':
         return cmdConfig(args, asJson);
+      case 'dr':
+      case 'backup':
+      case 'disaster-recovery':
+      case 'dr-backup':
+        return runDrCommand(args);
       default:
         process.stderr.write(`未知命令: ${args.command}\n运行 ` + `npx tsx src/cli.ts help 查看用法。\n`);
         return 4;
